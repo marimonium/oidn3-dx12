@@ -8,6 +8,8 @@ A standalone C++20 DirectX 12 port of the **Intel® Open Image Denoise 3** ([`Re
 
 Built purely on standard DirectX 12 (SM 6.10 LinearAlgebra), the same codebase runs across **AMD (RDNA 4), NVIDIA, and Intel GPUs**, **Microsoft WARP 1.0.23**, and **SM 6.6 DP4A fallback** hardware.
 
+> Built with **Gemini Neon**.
+
 ![Real-Time DXR 1.1 RayQuery Path Tracing (Left: 1 spp Noisy) vs OIDN 3 SM 6.10 Temporal 1.5x Denoised 1080p at 87 FPS (Right)](docs/sample_preview.jpg)
 *Real-time interactive sample on AMD Radeon RX 9060 XT (`1280×720 → 1920×1080` Temporal 1.5×, 1 spp DXR 1.1 RayQuery + Bounded VNDF Smith–GGX + HDR IBL MIS + Zero-Copy GPU OIDN 3: **87 FPS** in-window / **104 FPS** headless).*
 

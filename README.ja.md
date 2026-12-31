@@ -8,6 +8,8 @@ Intel® Open Image Denoise 3 ([`RenderKit/oidn` `oidn3` branch](https://github.c
 
 標準 DirectX 12 (SM 6.10 LinearAlgebra) のみで構築されており、**AMD (RDNA 4) / NVIDIA / Intel の SM 6.10 対応 GPU、WARP 1.0.23 ソフトウェアアダプタ、さらに SM 6.6 DP4A フォールバック** まで単一コードベースで動作します。
 
+> 本プロジェクトは **Gemini Neon** を使って制作しました。
+
 ![リアルタイム DXR 1.1 RayQuery パストレーシング（左：1 spp 生入力）vs OIDN 3 SM 6.10 Temporal 1.5× デノイズ 1080p 87 FPS（右）](docs/sample_preview.jpg)
 *AMD Radeon RX 9060 XT 上でのリアルタイム実行画面（`1280×720 → 1920×1080` Temporal 1.5×、1 spp DXR 1.1 RayQuery ＋ Bounded VNDF Smith–GGX ＋ HDR IBL MIS ＋ ゼロコピー GPU OIDN 3：ウィンドウ表示 **87 FPS** / ヘッドレス **104 FPS**）*
 
