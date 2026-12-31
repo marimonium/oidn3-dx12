@@ -41,6 +41,7 @@ void printUsage() {
     "  --backend auto|linalg|fallback  Compute backend (default: auto)\n"
     "  --precision int8|fp8        U-Net matrix precision (default: int8; fp8 uses E4M3FN)\n"
     "  --iters <N>                 Timed benchmark iterations after 1 warmup (default: 1)\n"
+    "  --profile                   Print per-pass GPU timestamp breakdown\n"
     "  --warp                      Use WARP 1.0.23 software adapter (supports SM 6.10 LinAlg)\n"
     "  --shader-dir <dir>          Directory containing compiled .dxil shaders (default: shaders)\n"
     "  --debug                     Enable D3D12 debug layer\n"
@@ -198,6 +199,7 @@ int main(int argc, char** argv) {
         else throw std::runtime_error("Invalid --precision: " + v);
       }
       else if (arg == "--iters") benchIters = std::max(1, std::stoi(next()));
+      else if (arg == "--profile") cfg.enableProfiling = true;
       else if (arg == "--warp") cfg.useWarp = true;
       else if (arg == "--shader-dir") cfg.shaderDir = next();
       else if (arg == "--debug") cfg.enableDebugLayer = true;
@@ -285,6 +287,40 @@ int main(int argc, char** argv) {
                   benchIters, med, sum / benchIters, times.front());
     } else {
       std::printf("DX12 Execute: %.2f ms\n", ms);
+    }
+
+    if (cfg.enableProfiling) {
+      const auto& passes = denoiser.getLastPassTimings();
+      double totalPassMs = 0.0;
+      for (const auto& pt : passes) totalPassMs += pt.gpuMs;
+      std::printf("\n--- Per-Pass GPU Profile (sum=%.3f ms) ---\n", totalPassMs);
+      std::printf("%-22s %9s %7s\n", "Pass", "Time(ms)", "Share");
+      for (const auto& pt : passes) {
+        double pct = (totalPassMs > 0.0) ? (100.0 * pt.gpuMs / totalPassMs) : 0.0;
+        std::printf("%-22s %9.3f %6.1f%%\n", pt.name.c_str(), pt.gpuMs, pct);
+      }
+      // Group summary by pass category
+      double tSpat = 0, tExpd = 0, tProj = 0, tFe = 0, tPool = 0, tEmbed = 0, tPost = 0, tOther = 0;
+      for (const auto& pt : passes) {
+        if (pt.name.find(".spat_conv") != std::string::npos) tSpat += pt.gpuMs;
+        else if (pt.name.find(".expd_conv") != std::string::npos) tExpd += pt.gpuMs;
+        else if (pt.name.find(".proj_conv") != std::string::npos) tProj += pt.gpuMs;
+        else if (pt.name.find(".fe_conv") != std::string::npos) tFe += pt.gpuMs;
+        else if (pt.name.find(".pool") != std::string::npos) tPool += pt.gpuMs;
+        else if (pt.name == "input_embed") tEmbed += pt.gpuMs;
+        else if (pt.name == "input_pyramid" || pt.name.find("output_filter") != std::string::npos) tPost += pt.gpuMs;
+        else tOther += pt.gpuMs;
+      }
+      auto pctOf = [&](double v) { return (totalPassMs > 0.0) ? (100.0 * v / totalPassMs) : 0.0; };
+      std::printf("--- Category Breakdown ---\n");
+      std::printf("  spat_conv (3x3) : %7.3f ms (%5.1f%%)\n", tSpat, pctOf(tSpat));
+      std::printf("  expd_conv (1x1) : %7.3f ms (%5.1f%%)\n", tExpd, pctOf(tExpd));
+      std::printf("  proj_conv (1x1) : %7.3f ms (%5.1f%%)\n", tProj, pctOf(tProj));
+      std::printf("  fe_conv   (1x1) : %7.3f ms (%5.1f%%)\n", tFe, pctOf(tFe));
+      std::printf("  input_embed     : %7.3f ms (%5.1f%%)\n", tEmbed, pctOf(tEmbed));
+      std::printf("  maxpool2x2      : %7.3f ms (%5.1f%%)\n", tPool, pctOf(tPool));
+      std::printf("  pyramid+outfilt : %7.3f ms (%5.1f%%)\n", tPost, pctOf(tPost));
+      std::printf("  other (ae/dis)  : %7.3f ms (%5.1f%%)\n\n", tOther, pctOf(tOther));
     }
 
     saveImage(outputPath, outImg, true);

@@ -25,10 +25,16 @@ enum class FilterMode {
   Temporal  // RTViewportTemporalDenoiseUpscale (K=3, recurrent + 1x..3x upscaling)
 };
 
+struct PassTiming {
+  std::string name;
+  double gpuMs = 0.0;
+};
+
 struct DeviceConfig {
   bool useWarp = false;
   uint32_t adapterIndex = 0;
   bool enableDebugLayer = false;
+  bool enableProfiling = false;
   BackendMode backend = BackendMode::Auto;
   PrecisionMode precision = PrecisionMode::Int8;
   std::string shaderDir = "shaders";
@@ -128,6 +134,9 @@ public:
 
   // Resets temporal recurrence state
   void resetHistory();
+
+  // Returns per-pass GPU timings from the last execute() when DeviceConfig::enableProfiling is true
+  const std::vector<PassTiming>& getLastPassTimings() const;
 
 private:
   struct Impl;

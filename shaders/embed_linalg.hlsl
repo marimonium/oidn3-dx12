@@ -54,9 +54,9 @@ StructuredBuffer<float4> InDilatedMDS  : register(t6);
 StructuredBuffer<float4> InHistOutput  : register(t7);
 StructuredBuffer<float4> InHistHidden  : register(t8);
 StructuredBuffer<float>  InAutoExp     : register(t9);
-ByteAddressBuffer        WeightA       : register(t10); // [inCPadded][64] F16 RowMajor
+ByteAddressBuffer        WeightA       : register(t10); // [inCPadded][64] F16 ColMajor (GPU-converted)
 StructuredBuffer<float>  BiasA         : register(t11); // [64] F32
-ByteAddressBuffer        WeightB       : register(t12); // [64][32] F16 RowMajor
+ByteAddressBuffer        WeightB       : register(t12); // [64][32] F16 ColMajor (GPU-converted)
 StructuredBuffer<float>  BiasB         : register(t13); // [32] F32
 
 RWByteAddressBuffer      OutEmbed      : register(u0); // [tileH/2][tileW/2][128] U8 HWC
@@ -221,19 +221,26 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
 
     // 2. conv_a: [16 x inCPadded] F16 * [inCPadded x 64] F16 -> [16 x 64] F32 + BiasA -> ReLU -> F16 gsMid
-    for (uint ocTile = 0u; ocTile < 64u; ocTile += 16u) {
-        auto acc = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
-        for (uint icTile = 0u; icTile < inCPadded; icTile += 16u) {
-            auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
-                gsIn, icTile, 32u, MatrixLayout::RowMajor);
-            uint wOffBytes = (icTile * 64u + ocTile) * 2u;
-            auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
-                WeightA, wOffBytes, 64u * 2u, MatrixLayout::RowMajor);
-            acc.MultiplyAccumulate(matA, matB);
-        }
-        acc.Store(gsAcc, 0u, 16u, MatrixLayout::RowMajor);
-        GroupMemoryBarrierWithGroupSync();
+    // Hold all 4 OC tiles in registers so matA is loaded only once per icTile!
+    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE> accA[4];
+    [unroll] for (uint k = 0u; k < 4u; ++k)
+        accA[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
 
+    for (uint icTile = 0u; icTile < inCPadded; icTile += 16u) {
+        auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
+            gsIn, icTile, 32u, MatrixLayout::RowMajor);
+        [unroll] for (uint k = 0u; k < 4u; ++k) {
+            uint ocTile = k * 16u;
+            uint wOffBytes = (ocTile * inCPadded + icTile) * 2u;
+            auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
+                WeightA, wOffBytes, inCPadded * 2u, MatrixLayout::ColMajor);
+            accA[k].MultiplyAccumulate(matA, matB);
+        }
+    }
+    [unroll] for (uint k = 0u; k < 4u; ++k) {
+        uint ocTile = k * 16u;
+        accA[k].Store(gsAcc, 0u, 16u, MatrixLayout::RowMajor);
+        GroupMemoryBarrierWithGroupSync();
         for (uint i = gidx; i < 256u; i += 32u) {
             uint p = i >> 4;
             uint o = i & 15u;
@@ -243,29 +250,26 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         GroupMemoryBarrierWithGroupSync();
     }
 
-    // Zero gsOutPacked (128 uints)
-    for (uint i = gidx; i < 128u; i += 32u)
-        gsOutPacked[i] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-
     // 3. conv_b: [16 x 64] F16 * [64 x 32] F16 -> [16 x 32] F32 + BiasB -> round + clamp[0..255] -> 2x2 pixel-unshuffle
-    for (uint ocTile = 0u; ocTile < 32u; ocTile += 16u) {
-        auto acc = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
-        for (uint icTile = 0u; icTile < 64u; icTile += 16u) {
-            auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
-                gsMid, icTile, 64u, MatrixLayout::RowMajor);
-            uint wOffBytes = (icTile * 32u + ocTile) * 2u;
+    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE> accB[2];
+    accB[0] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
+    accB[1] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
+    [unroll] for (uint icTile = 0u; icTile < 64u; icTile += 16u) {
+        auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
+            gsMid, icTile, 64u, MatrixLayout::RowMajor);
+        [unroll] for (uint k = 0u; k < 2u; ++k) {
+            uint ocTile = k * 16u;
+            uint wOffBytes = (ocTile * 64u + icTile) * 2u;
             auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
-                WeightB, wOffBytes, 32u * 2u, MatrixLayout::RowMajor);
-            acc.MultiplyAccumulate(matA, matB);
+                WeightB, wOffBytes, 64u * 2u, MatrixLayout::ColMajor);
+            accB[k].MultiplyAccumulate(matA, matB);
         }
-        acc.Store(gsAcc, 0u, 16u, MatrixLayout::RowMajor);
+    }
+    [unroll] for (uint k = 0u; k < 2u; ++k) {
+        uint ocTile = k * 16u;
+        accB[k].Store(gsAcc, 0u, 16u, MatrixLayout::RowMajor);
         GroupMemoryBarrierWithGroupSync();
 
-        // Pack 4 pixels (2x2) of channel c into one uint32!
-        // Pixel (r, 2*u + j) has index p = r * 8 + (2*u + j).
-        // Destination half-res pixel u (0..3), channel group (ocTile + o):
-        // bytes [0..3] = (r=0,j=0), (r=0,j=1), (r=1,j=0), (r=1,j=1) -> exact 2x2 pixel-unshuffle!
         for (uint idx = gidx; idx < 64u; idx += 32u) {
             uint u = idx >> 4; // 0..3 half-res column
             uint o = idx & 15u;

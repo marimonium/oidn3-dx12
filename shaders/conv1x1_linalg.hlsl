@@ -1,21 +1,17 @@
-// OIDN 3 Pointwise 1x1 Quantized Convolution + MaxPool2x2 using DX12 SM 6.10 LinearAlgebra
+// OIDN 3 Pointwise 1x1 Quantized Convolution using DX12 SM 6.10 LinearAlgebra (dx::linalg::Matrix)
 // Modes:
-//   mode == 0: expd_conv / plain 1x1 U8xI8->I32 -> scale/bias -> rnde -> clamp[0..255] -> U8 HWC
-//   mode == 1: proj_conv + residual (adds float(Res[p, oc]) * resScale before rnde + clamp[0..255])
+//   mode == 0: expd_conv / plain 1x1 -> scale/bias -> rnde -> clamp[0..255] -> U8/FP8 HWC
+//   mode == 1: proj_conv + residual (adds Res[p, oc] * resScale before rnde + clamp[0..255])
 //   mode == 2: fe_conv -> scale/bias -> E3M4 float8 -> 2x2 pixel_shuffle into [2H][2W][featCPadded]
-// Plus cs_maxpool2x2 for 2x2 U8 max pooling.
+//
+// Weights layout: [OCPadded][IC] ColumnMajor (converted on GPU via ConvertLinearAlgebraMatrix).
+// Wave32 path: 4-wave ThreadGroup [numthreads(128,1,1)]:
+//   - TILE_OC_256 (OCPadded > 128): 32 pixels x 256 OC (4 waves x 32px x 64oc), reads InSrc ONCE!
+//   - default     (OCPadded <= 128): 64 pixels x 128 OC (2 px-halves x 2 oc-halves, each wave 32px x 64oc)!
 #include <dx/linalg.h>
 #include "common.hlsli"
 
 using namespace dx::linalg;
-
-#if defined(USE_WAVE_SCOPE)
-  #define LINALG_SCOPE MatrixScope::Wave
-  #define WAVE_SIZE_ATTR [WaveSize(32)]
-#else
-  #define LINALG_SCOPE MatrixScope::ThreadGroup
-  #define WAVE_SIZE_ATTR
-#endif
 
 cbuffer Conv1x1CB : register(b0) {
     uint H;
@@ -28,22 +24,215 @@ cbuffer Conv1x1CB : register(b0) {
     float resScale;   // for mode 1
 };
 
-ByteAddressBuffer       InSrc    : register(t0); // [H][W][IC] U8 HWC (+16 padding pixels)
-ByteAddressBuffer       InRes    : register(t1); // [H][W][OC] U8 HWC (mode 1 only)
-ByteAddressBuffer       Weights  : register(t2); // [IC][OCPadded] I8 RowMajor
+ByteAddressBuffer       InSrc    : register(t0); // [H][W][IC] U8/FP8 HWC (+64 padding pixels)
+ByteAddressBuffer       InRes    : register(t1); // [H][W][OC] U8/FP8 HWC (mode 1 only)
+ByteAddressBuffer       Weights  : register(t2); // [OCPadded][IC] I8/FP8 ColMajor
 StructuredBuffer<float> ScaleBuf : register(t3); // [OCPadded]
 StructuredBuffer<float> BiasBuf  : register(t4); // [OCPadded]
 
 RWByteAddressBuffer     OutDst   : register(u0);
 
-groupshared uint gsA[16 * 4]; // 16 pixels x 16 bytes (U8 or F8_E4M3FN) = 64 uints
+#if defined(USE_WAVE_SCOPE)
+
+#if defined(TILE_OC_256)
+groupshared uint gsA[32 * 4]; // 32 pixels x 16 bytes = 128 uints (512 bytes)
+#else
+groupshared uint gsA[64 * 4]; // 64 pixels x 16 bytes = 256 uints (1024 bytes)
+#endif
+
+#if defined(USE_FP8)
+groupshared float gsC[4 * 256]; // 4 waves x 16x16 F32
+#else
+groupshared int   gsC[4 * 256]; // 4 waves x 16x16 I32
+#endif
+
+void emitTile16x16(uint pTile, uint oc0, uint totalPixels, uint cIdxBase, uint lane, float4 sc, float4 bi) {
+    if (oc0 >= OCPadded || pTile >= totalPixels) return;
+
+    if (mode != 2u) {
+        uint dw = lane & 3u;
+        uint cBase = dw * 4u;
+        uint oBase = oc0 + cBase;
+        if (oBase < OC) {
+            [unroll]
+            for (uint step = 0u; step < 2u; ++step) {
+                uint i = lane + step * 32u;
+                uint p = i >> 2;
+                uint pIdx = pTile + p;
+                if (pIdx < totalPixels) {
+                    uint baseIdx = cIdxBase + p * 16u + cBase;
+                    float4 v4 = float4(gsC[baseIdx + 0u], gsC[baseIdx + 1u], gsC[baseIdx + 2u], gsC[baseIdx + 3u]) * sc + bi;
+                    if (mode == 1u) {
+                        uint resWord = InRes.Load(pIdx * OC + oBase);
+#if defined(USE_FP8)
+                        float4 rf = Convert<ComponentType::F32, ComponentType::F8_E4M3FN>(vector<uint, 1>(resWord)).Data;
+                        v4 += rf * resScale;
+#else
+                        float4 rf = float4(resWord & 0xFFu, (resWord >> 8) & 0xFFu,
+                                           (resWord >> 16) & 0xFFu, (resWord >> 24) & 0xFFu);
+                        v4 += rf * resScale;
+#endif
+                    }
+#if defined(USE_FP8)
+                    uint packed = Convert<ComponentType::F8_E4M3FN, ComponentType::F32>(clamp(v4, 0.0f, 255.0f)).Data.x;
+#else
+                    uint4 q4 = uint4(clamp(round(v4), 0.0f, 255.0f));
+                    uint packed = q4.x | (q4.y << 8) | (q4.z << 16) | (q4.w << 24);
+#endif
+                    OutDst.Store(pIdx * OC + oBase, packed);
+                }
+            }
+        }
+    } else {
+        uint c0 = oc0 >> 2;
+        uint outW = W * 2u;
+        for (uint i = lane; i < 64u; i += 32u) {
+            uint p = i >> 2;
+            uint g = i & 3u;
+            uint pIdx = pTile + p;
+            if (pIdx < totalPixels && c0 < featCPadded) {
+                uint h = pIdx / W;
+                uint w = pIdx % W;
+                uint oh = h * 2u + (g >> 1);
+                uint ow = w * 2u + (g & 1u);
+
+                uint packed = 0u;
+                [unroll]
+                for (uint fc = 0u; fc < 4u; ++fc) {
+                    uint rawChLocal = fc * 4u + g;
+                    uint rawChGlobal = oc0 + rawChLocal;
+                    uint e3m4 = 0u;
+                    if (rawChGlobal < OC) {
+                        float v = float(gsC[cIdxBase + p * 16u + rawChLocal]) * ScaleBuf[rawChGlobal] + BiasBuf[rawChGlobal];
+                        e3m4 = floatToE3M4Byte(v);
+                    }
+                    packed |= (e3m4 << (fc * 8u));
+                }
+                uint outByteOff = (oh * outW + ow) * featCPadded + c0;
+                OutDst.Store(outByteOff, packed);
+            }
+        }
+    }
+}
+
+[WaveSize(32)]
+[numthreads(128, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
+    uint totalPixels = H * W;
+    uint waveId = gidx >> 5;
+    uint lane   = gidx & 31u;
+
+#if defined(TILE_OC_256)
+    uint pGroup  = gid.x * 32u;
+    uint ocGroup = gid.y * 256u;
+    if (pGroup >= totalPixels || ocGroup >= OCPadded) return;
+    uint p0      = pGroup;
+    uint aOff0   = 0u;
+    uint aOff1   = 256u;
+    uint ocBase  = ocGroup + waveId * 64u;
+#else
+    uint pGroup  = gid.x * 64u;
+    uint ocGroup = gid.y * 128u;
+    if (pGroup >= totalPixels || ocGroup >= OCPadded) return;
+    uint pHalf   = waveId >> 1;
+    uint ocHalf  = waveId & 1u;
+    uint p0      = pGroup + pHalf * 32u;
+    uint aOff0   = pHalf * 512u;
+    uint aOff1   = aOff0 + 256u;
+    uint ocBase  = ocGroup + ocHalf * 64u;
+#endif
+
+#if defined(USE_FP8)
+    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc0[4];
+    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc1[4];
+    [unroll] for (uint k = 0u; k < 4u; ++k) {
+        acc0[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0.0f);
+        acc1[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0.0f);
+    }
+#else
+    Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc0[4];
+    Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc1[4];
+    [unroll] for (uint k = 0u; k < 4u; ++k) {
+        acc0[k] = Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0);
+        acc1[k] = Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0);
+    }
+#endif
+
+    for (uint ic0 = 0u; ic0 < IC; ic0 += 16u) {
+#if defined(TILE_OC_256)
+        {
+            uint p  = gidx >> 2;
+            uint dw = gidx & 3u;
+            uint pIdx = pGroup + p;
+            gsA[gidx] = (pIdx < totalPixels) ? InSrc.Load(pIdx * IC + ic0 + dw * 4u) : 0u;
+        }
+#else
+        for (uint i = gidx; i < 256u; i += 128u) {
+            uint p  = i >> 2;
+            uint dw = i & 3u;
+            uint pIdx = pGroup + p;
+            gsA[i] = (pIdx < totalPixels) ? InSrc.Load(pIdx * IC + ic0 + dw * 4u) : 0u;
+        }
+#endif
+        GroupMemoryBarrierWithGroupSync();
+
+#if defined(USE_FP8)
+        auto matA0 = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::A, MatrixScope::Wave>::Load(
+            gsA, aOff0, 16u, MatrixLayout::RowMajor);
+        auto matA1 = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::A, MatrixScope::Wave>::Load(
+            gsA, aOff1, 16u, MatrixLayout::RowMajor);
+#else
+        auto matA0 = Matrix<ComponentType::U8, 16, 16, MatrixUse::A, MatrixScope::Wave>::Load(
+            gsA, aOff0, 16u, MatrixLayout::RowMajor);
+        auto matA1 = Matrix<ComponentType::U8, 16, 16, MatrixUse::A, MatrixScope::Wave>::Load(
+            gsA, aOff1, 16u, MatrixLayout::RowMajor);
+#endif
+        [unroll]
+        for (uint k = 0u; k < 4u; ++k) {
+            uint ocSafe = min(ocBase + k * 16u, OCPadded - 16u);
+#if defined(USE_FP8)
+            auto matB = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::B, MatrixScope::Wave>::Load<16>(
+                Weights, ocSafe * IC + ic0, IC, MatrixLayout::ColMajor);
+#else
+            auto matB = Matrix<ComponentType::I8, 16, 16, MatrixUse::B, MatrixScope::Wave>::Load<16>(
+                Weights, ocSafe * IC + ic0, IC, MatrixLayout::ColMajor);
+#endif
+            acc0[k].MultiplyAccumulate(matA0, matB);
+            acc1[k].MultiplyAccumulate(matA1, matB);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    uint cIdxBase = waveId * 256u;
+    uint dw = lane & 3u;
+    [unroll]
+    for (uint k = 0u; k < 4u; ++k) {
+        uint oc0 = ocBase + k * 16u;
+        uint oBase = min(oc0, OCPadded - 16u) + dw * 4u;
+        float4 sc = float4(ScaleBuf[oBase + 0u], ScaleBuf[oBase + 1u], ScaleBuf[oBase + 2u], ScaleBuf[oBase + 3u]);
+        float4 bi = float4(BiasBuf[oBase + 0u],  BiasBuf[oBase + 1u],  BiasBuf[oBase + 2u],  BiasBuf[oBase + 3u]);
+
+        acc0[k].Store(gsC, cIdxBase, 16u, MatrixLayout::RowMajor);
+        GroupMemoryBarrier();
+        emitTile16x16(p0, oc0, totalPixels, cIdxBase, lane, sc, bi);
+        GroupMemoryBarrier();
+
+        acc1[k].Store(gsC, cIdxBase, 16u, MatrixLayout::RowMajor);
+        GroupMemoryBarrier();
+        emitTile16x16(p0 + 16u, oc0, totalPixels, cIdxBase, lane, sc, bi);
+        GroupMemoryBarrier();
+    }
+}
+
+#else // ThreadGroup scope (e.g. WARP 1.0.23)
+
+groupshared uint gsA[16 * 4];
 #if defined(USE_FP8)
 groupshared float gsC[16 * 16];
 #else
 groupshared int   gsC[16 * 16];
 #endif
 
-WAVE_SIZE_ATTR
 [numthreads(32, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     uint p0  = gid.x * 16u;
@@ -52,9 +241,9 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     if (p0 >= totalPixels || oc0 >= OCPadded) return;
 
 #if defined(USE_FP8)
-    auto acc = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
+    auto acc = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::ThreadGroup>::Splat(0.0f);
 #else
-    auto acc = Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0);
+    auto acc = Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::ThreadGroup>::Splat(0);
 #endif
 
     uint ic0 = 0u;
@@ -68,15 +257,15 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         GroupMemoryBarrierWithGroupSync();
 
 #if defined(USE_FP8)
-        auto matA = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
+        auto matA = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::A, MatrixScope::ThreadGroup>::Load(
             gsA, 0u, 16u, MatrixLayout::RowMajor);
-        auto matB = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
-            Weights, ic0 * OCPadded + oc0, OCPadded, MatrixLayout::RowMajor);
+        auto matB = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::B, MatrixScope::ThreadGroup>::Load<16>(
+            Weights, oc0 * IC + ic0, IC, MatrixLayout::ColMajor);
 #else
-        auto matA = Matrix<ComponentType::U8, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
+        auto matA = Matrix<ComponentType::U8, 16, 16, MatrixUse::A, MatrixScope::ThreadGroup>::Load(
             gsA, 0u, 16u, MatrixLayout::RowMajor);
-        auto matB = Matrix<ComponentType::I8, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
-            Weights, ic0 * OCPadded + oc0, OCPadded, MatrixLayout::RowMajor);
+        auto matB = Matrix<ComponentType::I8, 16, 16, MatrixUse::B, MatrixScope::ThreadGroup>::Load<16>(
+            Weights, oc0 * IC + ic0, IC, MatrixLayout::ColMajor);
 #endif
         acc.MultiplyAccumulate(matA, matB);
         GroupMemoryBarrierWithGroupSync();
@@ -87,7 +276,6 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
 
     if (mode != 2u) {
-        // Mode 0 (plain) or Mode 1 (residual)
         for (uint i = gidx; i < 64u; i += 32u) {
             uint p  = i >> 2;
             uint dw = i & 3u;
@@ -125,7 +313,6 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             }
         }
     } else {
-        // Mode 2: fe_conv -> E3M4 float8 -> 2x2 pixel_shuffle!
         uint c0 = oc0 >> 2;
         uint outW = W * 2u;
         for (uint i = gidx; i < 64u; i += 32u) {
@@ -157,34 +344,4 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     }
 }
 
-// 2x2 MaxPool for U8 HWC tensors: [H][W][OC] -> [H/2][W/2][OC]
-[numthreads(64, 1, 1)]
-void cs_maxpool2x2(uint3 dtid : SV_DispatchThreadID) {
-    uint outH = H >> 1;
-    uint outW = W >> 1;
-    uint oc4Count = OC >> 2;
-    uint totalOut = outH * outW * oc4Count;
-    uint idx = dtid.x;
-    if (idx >= totalOut) return;
-
-    uint pOut = idx / oc4Count;
-    uint oc4  = idx % oc4Count;
-    uint oh = pOut / outW;
-    uint ow = pOut % outW;
-    uint cByte = oc4 * 4u;
-
-    uint v00 = InSrc.Load(((oh * 2u + 0u) * W + (ow * 2u + 0u)) * OC + cByte);
-    uint v01 = InSrc.Load(((oh * 2u + 0u) * W + (ow * 2u + 1u)) * OC + cByte);
-    uint v10 = InSrc.Load(((oh * 2u + 1u) * W + (ow * 2u + 0u)) * OC + cByte);
-    uint v11 = InSrc.Load(((oh * 2u + 1u) * W + (ow * 2u + 1u)) * OC + cByte);
-
-    uint packed = 0u;
-    [unroll]
-    for (uint b = 0u; b < 4u; ++b) {
-        uint s = b * 8u;
-        uint m0 = max((v00 >> s) & 0xFFu, (v01 >> s) & 0xFFu);
-        uint m1 = max((v10 >> s) & 0xFFu, (v11 >> s) & 0xFFu);
-        packed |= (max(m0, m1) << s);
-    }
-    OutDst.Store(pOut * OC + cByte, packed);
-}
+#endif

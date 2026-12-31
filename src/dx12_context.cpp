@@ -196,9 +196,10 @@ void Dx12Context::init(const DeviceConfig& config) {
 
   D3D12_QUERY_HEAP_DESC qhd{};
   qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-  qhd.Count = 2;
+  qhd.Count = kMaxTimestampQueries;
+  profilingEnabled_ = config.enableProfiling;
   if (SUCCEEDED(device_->CreateQueryHeap(&qhd, IID_PPV_ARGS(&queryHeap_)))) {
-    queryReadback_ = createReadbackBuffer(2 * sizeof(uint64_t));
+    queryReadback_ = createReadbackBuffer(kMaxTimestampQueries * sizeof(uint64_t));
   }
 }
 
@@ -315,6 +316,52 @@ void Dx12Context::uploadBufferSync(GpuBuffer& dst, const void* data, uint64_t by
   endCommandsAndWait();
 }
 
+bool Dx12Context::convertMatrixRowToColMajor(GpuBuffer& srcRowMajor, GpuBuffer& dstColMajor,
+                                             uint32_t numRows, uint32_t numCols,
+                                             uint32_t elemBytes, uint32_t batchCount) {
+  ComPtr<ID3D12Device17> dev17;
+  ComPtr<ID3D12GraphicsCommandList13> cmd13;
+  if (FAILED(device_->QueryInterface(IID_PPV_ARGS(&dev17))) ||
+      FAILED(cmdList_->QueryInterface(IID_PPV_ARGS(&cmd13)))) {
+    return false;
+  }
+
+  D3D12_LINEAR_ALGEBRA_DATATYPE dt =
+      (elemBytes == 2u) ? D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16 : D3D12_LINEAR_ALGEBRA_DATATYPE_UINT8;
+  const uint32_t matBytes = numRows * numCols * elemBytes;
+
+  D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_DEST_INFO destTemplate{};
+  destTemplate.DestLayout   = D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR;
+  destTemplate.DestStride   = numRows * elemBytes;
+  destTemplate.NumRows      = numRows;
+  destTemplate.NumColumns   = numCols;
+  destTemplate.DestDataType = dt;
+  dev17->GetLinearAlgebraMatrixConversionDestinationInfo(&destTemplate);
+  if (destTemplate.DestSize == 0 || static_cast<uint64_t>(destTemplate.DestSize) * batchCount > dstColMajor.size) {
+    return false;
+  }
+
+  std::vector<D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO> infos(batchCount);
+  for (uint32_t b = 0; b < batchCount; ++b) {
+    infos[b].DestInfo = destTemplate;
+    infos[b].SrcInfo.SrcSize     = matBytes;
+    infos[b].SrcInfo.SrcDataType = dt;
+    infos[b].SrcInfo.SrcLayout   = D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR;
+    infos[b].SrcInfo.SrcStride   = numCols * elemBytes;
+    infos[b].DataDesc.SrcVA      = srcRowMajor.gpuAddress() + static_cast<uint64_t>(b) * matBytes;
+    infos[b].DataDesc.DestVA     = dstColMajor.gpuAddress() + static_cast<uint64_t>(b) * destTemplate.DestSize;
+  }
+
+  beginCommands();
+  transition(srcRowMajor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(dstColMajor, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  cmd13->ConvertLinearAlgebraMatrix(infos.data(), batchCount);
+  uavBarrier(&dstColMajor);
+  transition(dstColMajor, D3D12_RESOURCE_STATE_COMMON);
+  endCommandsAndWait();
+  return true;
+}
+
 void Dx12Context::zeroBuffer(GpuBuffer& dst) {
   if (!dst.resource || dst.size == 0) return;
   std::vector<uint8_t> zeros(static_cast<size_t>(dst.size), 0);
@@ -411,15 +458,43 @@ ComPtr<ID3D12PipelineState> Dx12Context::createComputePsoFromFile(
 void Dx12Context::beginCommands() {
   checkHr(cmdAlloc_->Reset(), "CommandAllocator::Reset failed");
   checkHr(cmdList_->Reset(cmdAlloc_.Get(), nullptr), "CommandList::Reset failed");
+  pendingPassNames_.clear();
+  nextQueryIdx_ = 2;
   if (queryHeap_) {
     cmdList_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+  }
+}
+
+void Dx12Context::beginPass(const char* name) {
+  // Emit D3D12/PIX/RGP ASCII event marker (visible in Radeon GPU Profiler & PIX)
+  if (cmdList_ && name) {
+    // Metadata 1 = ANSI string marker for PIX/RGP
+    cmdList_->BeginEvent(1, name, static_cast<UINT>(std::strlen(name) + 1));
+  }
+  if (profilingEnabled_ && queryHeap_ && nextQueryIdx_ + 2 <= kMaxTimestampQueries) {
+    pendingPassNames_.emplace_back(name ? name : "");
+    cmdList_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, nextQueryIdx_);
+    nextQueryIdx_++;
+  }
+}
+
+void Dx12Context::endPass() {
+  if (profilingEnabled_ && queryHeap_ && !pendingPassNames_.empty() && nextQueryIdx_ <= kMaxTimestampQueries) {
+    // Ensure only paired queries are written
+    if ((nextQueryIdx_ & 1u) == 1u) {
+      cmdList_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, nextQueryIdx_);
+      nextQueryIdx_++;
+    }
+  }
+  if (cmdList_) {
+    cmdList_->EndEvent();
   }
 }
 
 double Dx12Context::endCommandsAndWait() {
   if (queryHeap_) {
     cmdList_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-    cmdList_->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2,
+    cmdList_->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, nextQueryIdx_,
                                queryReadback_.resource.Get(), 0);
   }
   checkHr(cmdList_->Close(), "CommandList::Close failed");
@@ -440,13 +515,25 @@ double Dx12Context::endCommandsAndWait() {
   QueryPerformanceCounter(&t1);
 
   if (queryHeap_ && timestampFreq_ > 0) {
-    uint64_t ts[2]{};
+    std::vector<uint64_t> ts(nextQueryIdx_, 0);
     void* p = nullptr;
-    D3D12_RANGE range{ 0, sizeof(ts) };
+    D3D12_RANGE range{ 0, nextQueryIdx_ * sizeof(uint64_t) };
     if (SUCCEEDED(queryReadback_.resource->Map(0, &range, &p))) {
-      std::memcpy(ts, p, sizeof(ts));
+      std::memcpy(ts.data(), p, nextQueryIdx_ * sizeof(uint64_t));
       D3D12_RANGE empty{ 0, 0 };
       queryReadback_.resource->Unmap(0, &empty);
+
+      if (profilingEnabled_ && !pendingPassNames_.empty()) {
+        const size_t nPasses = pendingPassNames_.size();
+        lastPassTimings_.clear();
+        lastPassTimings_.reserve(nPasses);
+        for (size_t i = 0; i < nPasses; ++i) {
+          uint64_t s = ts[2 + i * 2];
+          uint64_t e = ts[2 + i * 2 + 1];
+          double ms = (e >= s) ? (static_cast<double>(e - s) * 1000.0 / static_cast<double>(timestampFreq_)) : 0.0;
+          lastPassTimings_.push_back({ pendingPassNames_[i], ms });
+        }
+      }
       if (ts[1] > ts[0]) {
         return static_cast<double>(ts[1] - ts[0]) * 1000.0 / static_cast<double>(timestampFreq_);
       }

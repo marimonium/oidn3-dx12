@@ -111,6 +111,7 @@ struct Denoiser::Impl {
   ComPtr<ID3D12PipelineState> psoEmbed;
   ComPtr<ID3D12PipelineState> psoConv3x3;
   ComPtr<ID3D12PipelineState> psoConv1x1;
+  ComPtr<ID3D12PipelineState> psoConv1x1Oc256;
   ComPtr<ID3D12PipelineState> psoMaxPool;
   ComPtr<ID3D12PipelineState> psoPyrL0, psoPyrDown;
   ComPtr<ID3D12PipelineState> psoOutputFilter;
@@ -149,6 +150,43 @@ struct Denoiser::Impl {
   GpuBuffer bufPyr[5];
   GpuBuffer bufFilt[5];
 
+  // Upload RowMajor weight tensor and, when LinearAlgebra is active, convert it to ColumnMajor
+  // on the GPU via ID3D12GraphicsCommandList13::ConvertLinearAlgebraMatrix (with CPU fallback).
+  GpuBuffer uploadAndConvertWeight(const void* rowMajorData, uint32_t numRows, uint32_t numCols,
+                                   uint32_t elemBytes, uint32_t batchCount) {
+    const uint64_t totalBytes = static_cast<uint64_t>(batchCount) * numRows * numCols * elemBytes;
+    if (!ctx.info().usingLinAlg) {
+      GpuBuffer buf = ctx.createDefaultBuffer(totalBytes, false);
+      ctx.uploadBufferSync(buf, rowMajorData, totalBytes);
+      return buf;
+    }
+
+    GpuBuffer srcRow = ctx.createDefaultBuffer(totalBytes, false);
+    ctx.uploadBufferSync(srcRow, rowMajorData, totalBytes);
+    GpuBuffer dstCol = ctx.createDefaultBuffer(totalBytes, true);
+    if (ctx.convertMatrixRowToColMajor(srcRow, dstCol, numRows, numCols, elemBytes, batchCount)) {
+      return dstCol;
+    }
+
+    // Graceful CPU transpose fallback if ConvertLinearAlgebraMatrix is unavailable
+    const uint8_t* srcBytes = static_cast<const uint8_t*>(rowMajorData);
+    std::vector<uint8_t> colData(static_cast<size_t>(totalBytes));
+    const size_t matElems = static_cast<size_t>(numRows) * numCols;
+    for (uint32_t b = 0; b < batchCount; ++b) {
+      const uint8_t* sMat = srcBytes + b * matElems * elemBytes;
+      uint8_t* dMat = colData.data() + b * matElems * elemBytes;
+      for (uint32_t r = 0; r < numRows; ++r) {
+        for (uint32_t c = 0; c < numCols; ++c) {
+          std::memcpy(dMat + (static_cast<size_t>(c) * numRows + r) * elemBytes,
+                      sMat + (static_cast<size_t>(r) * numCols + c) * elemBytes,
+                      elemBytes);
+        }
+      }
+    }
+    ctx.uploadBufferSync(dstCol, colData.data(), totalBytes);
+    return dstCol;
+  }
+
   void uploadConv(ConvWeightsGpu& dst, const TzaArchive& tza, const std::string& prefix,
                   bool is3x3, bool hasResidual) {
     const auto& w = tza.get(prefix + ".weight");
@@ -159,16 +197,15 @@ struct Denoiser::Impl {
     dst.OCPadded = roundUp(dst.OC, 16u);
     dst.valid = true;
 
+    const uint32_t batchCount = is3x3 ? 9u : 1u;
     if (ctx.info().usingFp8) {
       std::vector<uint8_t> wPack = is3x3 ? repackWeight3x3Fp8(w, static_cast<int>(dst.OCPadded))
                                          : repackWeight1x1Fp8(w, static_cast<int>(dst.OCPadded));
-      dst.weight = ctx.createDefaultBuffer(wPack.size(), false);
-      ctx.uploadBufferSync(dst.weight, wPack.data(), wPack.size());
+      dst.weight = uploadAndConvertWeight(wPack.data(), dst.IC, dst.OCPadded, 1u, batchCount);
     } else {
       std::vector<int8_t> wPack = is3x3 ? repackWeight3x3I8(w, static_cast<int>(dst.OCPadded))
                                         : repackWeight1x1I8(w, static_cast<int>(dst.OCPadded));
-      dst.weight = ctx.createDefaultBuffer(wPack.size(), false);
-      ctx.uploadBufferSync(dst.weight, wPack.data(), wPack.size());
+      dst.weight = uploadAndConvertWeight(wPack.data(), dst.IC, dst.OCPadded, 1u, batchCount);
     }
     auto sPad = padFloat1D(s, static_cast<int>(dst.OCPadded));
     auto bPad = padFloat1D(b, static_cast<int>(dst.OCPadded));
@@ -227,6 +264,10 @@ struct Denoiser::Impl {
                                                    dir + (useLinAlg ? ("conv3x3" + laSuffix) : "conv3x3_fallback.dxil"));
     psoConv1x1      = ctx.createComputePsoFromFile(rsConv1x1.Get(),
                                                    dir + (useLinAlg ? ("conv1x1" + laSuffix) : "conv1x1_fallback.dxil"));
+    if (useLinAlg && ctx.info().usingWaveScope) {
+      psoConv1x1Oc256 = ctx.createComputePsoFromFile(
+          rsConv1x1.Get(), dir + "conv1x1_linalg" + precTag + "_oc256_wave.dxil");
+    }
     psoMaxPool      = ctx.createComputePsoFromFile(rsConv1x1.Get(), dir + "maxpool2x2.dxil");
     psoPyrL0        = ctx.createComputePsoFromFile(rsPyramid.Get(), dir + "pyramid_level0.dxil");
     psoPyrDown      = ctx.createComputePsoFromFile(rsPyramid.Get(), dir + "pyramid_downsample.dxil");
@@ -249,14 +290,12 @@ struct Denoiser::Impl {
     auto wAPack = repackWeight1x1F16(wA, static_cast<int>(embedInCPadded), 64);
     auto wBPack = repackWeight1x1F16(wB, 64, 32);
 
-    embedWeightA = ctx.createDefaultBuffer(wAPack.size() * sizeof(uint16_t), false);
+    embedWeightA = uploadAndConvertWeight(wAPack.data(), embedInCPadded, 64u, 2u, 1u);
     embedBiasA   = ctx.createDefaultBuffer(bA.bytes.size(), false);
-    embedWeightB = ctx.createDefaultBuffer(wBPack.size() * sizeof(uint16_t), false);
+    embedWeightB = uploadAndConvertWeight(wBPack.data(), 64u, 32u, 2u, 1u);
     embedBiasB   = ctx.createDefaultBuffer(bB.bytes.size(), false);
-    ctx.uploadBufferSync(embedWeightA, wAPack.data(), wAPack.size() * sizeof(uint16_t));
-    ctx.uploadBufferSync(embedBiasA,   bA.bytes.data(), bA.bytes.size());
-    ctx.uploadBufferSync(embedWeightB, wBPack.data(), wBPack.size() * sizeof(uint16_t));
-    ctx.uploadBufferSync(embedBiasB,   bB.bytes.data(), bB.bytes.size());
+    ctx.uploadBufferSync(embedBiasA, bA.bytes.data(), bA.bytes.size());
+    ctx.uploadBufferSync(embedBiasB, bB.bytes.data(), bB.bytes.size());
 
     uploadBlock(enc0,  tza, "enc0",  true,  true,  false);
     uploadBlock(enc1,  tza, "enc1",  true,  true,  false);
@@ -317,9 +356,9 @@ struct Denoiser::Impl {
       bufWarpedHid  = ctx.createDefaultBuffer(dstPix * 4 * sizeof(float), true);
     }
 
-    // U-Net level sizes (add 16 extra padding pixels to every U8 activation buffer so 16x16 Matrix::Load never reads OOB)
+    // U-Net level sizes (add 64 extra padding pixels to every U8 activation buffer so tiled loads never read OOB)
     auto makeActBuf = [&](uint32_t h, uint32_t w, uint32_t c) {
-      uint64_t bytes = (static_cast<uint64_t>(h) * w + 16ull) * c;
+      uint64_t bytes = (static_cast<uint64_t>(h) * w + 64ull) * c;
       auto b = ctx.createDefaultBuffer(bytes, true);
       ctx.zeroBuffer(b);
       return b;
@@ -367,8 +406,9 @@ struct Denoiser::Impl {
     prevAutoExp = false;
   }
 
-  void dispatchConv3x3(GpuBuffer& src, GpuBuffer* upSrc, const ConvWeightsGpu& w, GpuBuffer& dst,
-                       uint32_t H, uint32_t W, uint32_t upH, uint32_t upW) {
+  void dispatchConv3x3(const char* passName, GpuBuffer& src, GpuBuffer* upSrc, const ConvWeightsGpu& w,
+                       GpuBuffer& dst, uint32_t H, uint32_t W, uint32_t upH, uint32_t upW) {
+    ctx.beginPass(passName);
     auto* cmd = ctx.cmdList();
     ctx.transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (upSrc) ctx.transition(*upSrc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -386,24 +426,31 @@ struct Denoiser::Impl {
     cmd->SetComputeRootUnorderedAccessView(6, dst.gpuAddress());
 
     if (ctx.info().usingLinAlg) {
-      cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OC, 16u), 1);
+      if (ctx.info().usingWaveScope) {
+        cmd->Dispatch(ceilDiv(W, 16u), ceilDiv(H, 4u), ceilDiv(w.OC, 128u));
+      } else {
+        cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OC, 16u), 1);
+      }
     } else {
       uint32_t totalThreads = H * W * (w.OC >> 2);
       cmd->Dispatch(ceilDiv(totalThreads, 64u), 1, 1);
     }
     ctx.uavBarrier(&dst);
+    ctx.endPass();
   }
 
-  void dispatchConv1x1(GpuBuffer& src, GpuBuffer* res, const ConvWeightsGpu& w, GpuBuffer& dst,
-                       uint32_t H, uint32_t W, uint32_t convMode, uint32_t featCPadded) {
+  void dispatchConv1x1(const char* passName, GpuBuffer& src, GpuBuffer* res, const ConvWeightsGpu& w,
+                       GpuBuffer& dst, uint32_t H, uint32_t W, uint32_t convMode, uint32_t featCPadded) {
+    ctx.beginPass(passName);
     auto* cmd = ctx.cmdList();
     ctx.transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (res) ctx.transition(*res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     ctx.transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     Conv1x1CB cb{ H, W, w.IC, w.OC, w.OCPadded, convMode, featCPadded, w.residualScale };
+    const bool useOc256 = ctx.info().usingLinAlg && ctx.info().usingWaveScope && (w.OCPadded > 128u);
     cmd->SetComputeRootSignature(rsConv1x1.Get());
-    cmd->SetPipelineState(psoConv1x1.Get());
+    cmd->SetPipelineState(useOc256 ? psoConv1x1Oc256.Get() : psoConv1x1.Get());
     cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
     cmd->SetComputeRootShaderResourceView(1, src.gpuAddress());
     cmd->SetComputeRootShaderResourceView(2, res ? res->gpuAddress() : dummyBuf.gpuAddress());
@@ -413,15 +460,26 @@ struct Denoiser::Impl {
     cmd->SetComputeRootUnorderedAccessView(6, dst.gpuAddress());
 
     if (ctx.info().usingLinAlg) {
-      cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OCPadded, 16u), 1);
+      if (ctx.info().usingWaveScope) {
+        if (useOc256) {
+          cmd->Dispatch(ceilDiv(H * W, 32u), ceilDiv(w.OCPadded, 256u), 1);
+        } else {
+          cmd->Dispatch(ceilDiv(H * W, 64u), ceilDiv(w.OCPadded, 128u), 1);
+        }
+      } else {
+        cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OCPadded, 16u), 1);
+      }
     } else {
       uint32_t totalThreads = (convMode == 2u) ? (H * W * (featCPadded >> 2)) : (H * W * (w.OC >> 2));
       cmd->Dispatch(ceilDiv(totalThreads, 64u), 1, 1);
     }
     ctx.uavBarrier(&dst);
+    ctx.endPass();
   }
 
-  void dispatchMaxPool2x2(GpuBuffer& src, GpuBuffer& dst, uint32_t H, uint32_t W, uint32_t OC) {
+  void dispatchMaxPool2x2(const char* passName, GpuBuffer& src, GpuBuffer& dst,
+                          uint32_t H, uint32_t W, uint32_t OC) {
+    ctx.beginPass(passName);
     auto* cmd = ctx.cmdList();
     ctx.transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     ctx.transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -440,25 +498,28 @@ struct Denoiser::Impl {
     uint32_t totalOut = (H >> 1) * (W >> 1) * (OC >> 2);
     cmd->Dispatch(ceilDiv(totalOut, 64u), 1, 1);
     ctx.uavBarrier(&dst);
+    ctx.endPass();
   }
 
-  void runEncBlock(const BlockWeightsGpu& blk, GpuBuffer& in, GpuBuffer& outPooled, uint32_t H, uint32_t W) {
-    dispatchConv3x3(in, nullptr, blk.spat, bufTmpSpat, H, W, 0, 0);
-    dispatchConv1x1(bufTmpSpat, nullptr, blk.expd, bufTmpExpd, H, W, 0u, 0u);
-    dispatchConv1x1(bufTmpExpd, &bufTmpSpat, blk.proj, bufTmpProj, H, W, 1u, 0u);
-    dispatchMaxPool2x2(bufTmpProj, outPooled, H, W, blk.proj.OC);
+  void runEncBlock(const char* name, const BlockWeightsGpu& blk, GpuBuffer& in, GpuBuffer& outPooled,
+                   uint32_t H, uint32_t W) {
+    std::string p(name);
+    dispatchConv3x3((p + ".spat_conv").c_str(), in, nullptr, blk.spat, bufTmpSpat, H, W, 0, 0);
+    dispatchConv1x1((p + ".expd_conv").c_str(), bufTmpSpat, nullptr, blk.expd, bufTmpExpd, H, W, 0u, 0u);
+    dispatchConv1x1((p + ".proj_conv").c_str(), bufTmpExpd, &bufTmpSpat, blk.proj, bufTmpProj, H, W, 1u, 0u);
+    dispatchMaxPool2x2((p + ".pool").c_str(), bufTmpProj, outPooled, H, W, blk.proj.OC);
   }
 
-  void runDecBlock(const BlockWeightsGpu& blk, GpuBuffer& skip, GpuBuffer& upSrc,
+  void runDecBlock(const char* name, const BlockWeightsGpu& blk, GpuBuffer& skip, GpuBuffer& upSrc,
                    GpuBuffer* outTensor, GpuBuffer& outFe, uint32_t H, uint32_t W) {
-    dispatchConv3x3(skip, &upSrc, blk.spat, bufTmpSpat, H, W, H >> 1, W >> 1);
-    dispatchConv1x1(bufTmpSpat, nullptr, blk.expd, bufTmpExpd, H, W, 0u, 0u);
+    std::string p(name);
+    dispatchConv3x3((p + ".spat_conv").c_str(), skip, &upSrc, blk.spat, bufTmpSpat, H, W, H >> 1, W >> 1);
+    dispatchConv1x1((p + ".expd_conv").c_str(), bufTmpSpat, nullptr, blk.expd, bufTmpExpd, H, W, 0u, 0u);
     if (blk.proj.valid && outTensor) {
-      dispatchConv1x1(bufTmpExpd, &bufTmpSpat, blk.proj, *outTensor, H, W, 1u, 0u);
-      dispatchConv1x1(*outTensor, nullptr, blk.fe, outFe, H, W, 2u, blk.featCPadded);
+      dispatchConv1x1((p + ".proj_conv").c_str(), bufTmpExpd, &bufTmpSpat, blk.proj, *outTensor, H, W, 1u, 0u);
+      dispatchConv1x1((p + ".fe_conv").c_str(), *outTensor, nullptr, blk.fe, outFe, H, W, 2u, blk.featCPadded);
     } else {
-      // dec0: feature head replaces projection
-      dispatchConv1x1(bufTmpExpd, nullptr, blk.fe, outFe, H, W, 2u, blk.featCPadded);
+      dispatchConv1x1((p + ".fe_conv").c_str(), bufTmpExpd, nullptr, blk.fe, outFe, H, W, 2u, blk.featCPadded);
     }
   }
 
@@ -519,6 +580,7 @@ struct Denoiser::Impl {
 
     // 1. Autoexposure
     if (!hasFixedExp) {
+      ctx.beginPass("autoexposure");
       uint32_t binsW = ceilDiv(srcW, 16u);
       uint32_t binsH = ceilDiv(srcH, 16u);
       uint32_t numBins = binsW * binsH;
@@ -551,10 +613,12 @@ struct Denoiser::Impl {
       cmd->SetPipelineState(psoAutoExpFinal.Get());
       cmd->Dispatch(1, 1, 1);
       ctx.uavBarrier(&bufAeResult);
+      ctx.endPass();
     }
 
     // 2. Disocclusion (Temporal only)
     if (mode == FilterMode::Temporal) {
+      ctx.beginPass("disocclusion");
       bool even = (frameIndex % 2 == 0);
       GpuBuffer& prevDepthRead  = even ? bufPrevDepthA : bufPrevDepthB;
       GpuBuffer& prevDepthWrite = even ? bufPrevDepthB : bufPrevDepthA;
@@ -589,10 +653,12 @@ struct Denoiser::Impl {
       cmd->SetComputeRootUnorderedAccessView(5, prevDepthWrite.gpuAddress());
       cmd->Dispatch(ceilDiv(srcW, 8u), ceilDiv(srcH, 8u), 1);
       ctx.uavBarrier();
+      ctx.endPass();
     }
 
     // 3. InputEmbed (SM 6.10 LinearAlgebra or Fallback)
     {
+      ctx.beginPass("input_embed");
       ctx.transition(bufColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       ctx.transition(bufAlbedo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       ctx.transition(bufNormal, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -648,6 +714,7 @@ struct Denoiser::Impl {
         cmd->Dispatch(ceilDiv(halfW, 8u), ceilDiv(halfH, 8u), 1);
       }
       ctx.uavBarrier();
+      ctx.endPass();
     }
 
     // 4. U-Net Encoder (SM 6.10 LinearAlgebra or Fallback)
@@ -657,24 +724,25 @@ struct Denoiser::Impl {
     uint32_t h3 = h2 >> 1,    w3 = w2 >> 1;
     uint32_t h4 = h3 >> 1,    w4 = w3 >> 1;
 
-    runEncBlock(enc0, bufSkip0, bufSkip1, h0, w0);
-    runEncBlock(enc1, bufSkip1, bufSkip2, h1, w1);
-    runEncBlock(enc2, bufSkip2, bufSkip3, h2, w2);
-    runEncBlock(enc3, bufSkip3, bufEnc3Out, h3, w3);
+    runEncBlock("enc0", enc0, bufSkip0, bufSkip1, h0, w0);
+    runEncBlock("enc1", enc1, bufSkip1, bufSkip2, h1, w1);
+    runEncBlock("enc2", enc2, bufSkip2, bufSkip3, h2, w2);
+    runEncBlock("enc3", enc3, bufSkip3, bufEnc3Out, h3, w3);
 
     // 5. Bottleneck
-    dispatchConv3x3(bufEnc3Out,  nullptr, enc4a.spat, bufEnc4aOut, h4, w4, 0, 0);
-    dispatchConv3x3(bufEnc4aOut, nullptr, enc4b.spat, bufEnc4bOut, h4, w4, 0, 0);
-    dispatchConv1x1(bufEnc4bOut, nullptr, enc4b.fe,   bufFe[4],    h4, w4, 2u, enc4b.featCPadded);
+    dispatchConv3x3("enc4a.spat_conv", bufEnc3Out,  nullptr, enc4a.spat, bufEnc4aOut, h4, w4, 0, 0);
+    dispatchConv3x3("enc4b.spat_conv", bufEnc4aOut, nullptr, enc4b.spat, bufEnc4bOut, h4, w4, 0, 0);
+    dispatchConv1x1("enc4b.fe_conv",   bufEnc4bOut, nullptr, enc4b.fe,   bufFe[4],    h4, w4, 2u, enc4b.featCPadded);
 
     // 6. U-Net Decoder
-    runDecBlock(dec3, bufSkip3, bufEnc4bOut, &bufDec3Out, bufFe[3], h3, w3);
-    runDecBlock(dec2, bufSkip2, bufDec3Out,  &bufDec2Out, bufFe[2], h2, w2);
-    runDecBlock(dec1, bufSkip1, bufDec2Out,  &bufDec1Out, bufFe[1], h1, w1);
-    runDecBlock(dec0, bufSkip0, bufDec1Out,  nullptr,     bufFe[0], h0, w0);
+    runDecBlock("dec3", dec3, bufSkip3, bufEnc4bOut, &bufDec3Out, bufFe[3], h3, w3);
+    runDecBlock("dec2", dec2, bufSkip2, bufDec3Out,  &bufDec2Out, bufFe[2], h2, w2);
+    runDecBlock("dec1", dec1, bufSkip1, bufDec2Out,  &bufDec1Out, bufFe[1], h1, w1);
+    runDecBlock("dec0", dec0, bufSkip0, bufDec1Out,  nullptr,     bufFe[0], h0, w0);
 
     // 7. InputPyramid (L0..L4)
     {
+      ctx.beginPass("input_pyramid");
       ctx.transition(bufFe[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       if (mode == FilterMode::Temporal) {
         ctx.transition(bufWarpedPrev, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -716,13 +784,16 @@ struct Denoiser::Impl {
         cmd->Dispatch(ceilDiv(lw, 8u), ceilDiv(lh, 8u), 1);
         ctx.uavBarrier(&bufPyr[lvl]);
       }
+      ctx.endPass();
     }
 
     // 8. OutputFilter (L4 -> L3 -> L2 -> L1 -> L0)
     const uint32_t fePads[5] = { dec0.featCPadded, dec1.featCPadded, dec2.featCPadded, dec3.featCPadded, enc4b.featCPadded };
+    const char* filtNames[5] = { "output_filter.L0", "output_filter.L1", "output_filter.L2", "output_filter.L3", "output_filter.L4" };
     cmd->SetComputeRootSignature(rsOutput.Get());
     cmd->SetPipelineState(psoOutputFilter.Get());
     for (int lvl = 4; lvl >= 0; --lvl) {
+      ctx.beginPass(filtNames[lvl]);
       uint32_t fw = tileW >> lvl;
       uint32_t fh = tileH >> lvl;
       uint32_t cw = (lvl < 4) ? (tileW >> (lvl + 1)) : 0u;
@@ -756,6 +827,7 @@ struct Denoiser::Impl {
       uint32_t dispH = (lvl == 0) ? imgH : fh;
       cmd->Dispatch(ceilDiv(dispW, 8u), ceilDiv(dispH, 8u), 1);
       ctx.uavBarrier();
+      ctx.endPass();
     }
 
     double gpuMs = ctx.endCommandsAndWait();
@@ -791,6 +863,10 @@ double Denoiser::execute(const FrameInputs& inputs, const ImageView& output) {
 
 void Denoiser::resetHistory() {
   impl->resetHistory();
+}
+
+const std::vector<PassTiming>& Denoiser::getLastPassTimings() const {
+  return impl->ctx.lastPassTimings();
 }
 
 } // namespace oidn3_dx12

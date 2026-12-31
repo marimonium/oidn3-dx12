@@ -49,6 +49,12 @@ public:
   void uploadBufferSync(GpuBuffer& dst, const void* data, uint64_t byteSize);
   void readbackBufferSync(GpuBuffer& src, void* dstData, uint64_t byteSize);
 
+  // Convert a batch of [numRows x numCols] RowMajor matrices to ColumnMajor on GPU
+  // via ID3D12GraphicsCommandList13::ConvertLinearAlgebraMatrix (returns true if GPU-converted).
+  bool convertMatrixRowToColMajor(GpuBuffer& srcRowMajor, GpuBuffer& dstColMajor,
+                                  uint32_t numRows, uint32_t numCols,
+                                  uint32_t elemBytes, uint32_t batchCount = 1);
+
   void transition(GpuBuffer& buf, D3D12_RESOURCE_STATES newState);
   void uavBarrier(const GpuBuffer* buf = nullptr);
   void zeroBuffer(GpuBuffer& dst);
@@ -59,10 +65,20 @@ public:
                                                        const std::string& dxilPath);
 
   void beginCommands();
-  double endCommandsAndWait(); // returns elapsed ms via QPC (or GPU timestamp)
+  double endCommandsAndWait(); // returns elapsed ms via GPU timestamp (or QPC)
+
+  // RGP / PIX markers + per-pass GPU timestamp profiling
+  void beginPass(const char* name);
+  void endPass();
+  const std::vector<PassTiming>& lastPassTimings() const { return lastPassTimings_; }
 
 private:
   DeviceInfo info_{};
+  bool profilingEnabled_ = false;
+  static constexpr uint32_t kMaxTimestampQueries = 256;
+  std::vector<std::string> pendingPassNames_;
+  std::vector<PassTiming> lastPassTimings_;
+  uint32_t nextQueryIdx_ = 2; // 0 and 1 reserved for total frame start/end
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<ID3D12CommandAllocator> cmdAlloc_;
