@@ -1,0 +1,458 @@
+#include "dx12_context.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+
+namespace oidn3_dx12 {
+
+namespace {
+
+void checkHr(HRESULT hr, const char* msg) {
+  if (FAILED(hr)) {
+    std::ostringstream oss;
+    oss << msg << " (HRESULT=0x" << std::hex << static_cast<uint32_t>(hr) << ")";
+    throw std::runtime_error(oss.str());
+  }
+}
+
+std::string wideToUtf8(const wchar_t* wstr) {
+  if (!wstr) return "";
+  int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+  if (len <= 1) return "";
+  std::string out(static_cast<size_t>(len - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), len, nullptr, nullptr);
+  return out;
+}
+
+std::vector<uint8_t> readBinaryFile(const std::string& path) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) throw std::runtime_error("Failed to open shader DXIL: " + path);
+  size_t sz = static_cast<size_t>(f.tellg());
+  f.seekg(0);
+  std::vector<uint8_t> data(sz);
+  if (!f.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(sz)))
+    throw std::runtime_error("Failed to read shader DXIL: " + path);
+  return data;
+}
+
+} // namespace
+
+Dx12Context::~Dx12Context() {
+  if (fenceEvent_) {
+    CloseHandle(fenceEvent_);
+    fenceEvent_ = nullptr;
+  }
+}
+
+void Dx12Context::init(const DeviceConfig& config) {
+  if (config.useWarp && !config.warpDllPath.empty()) {
+    // Preload redistributable WARP 1.0.23+ (supports SM 6.10 & LinearAlgebra Tier 1.0)
+    HMODULE h = LoadLibraryA(config.warpDllPath.c_str());
+    if (!h) {
+      // Also try relative to executable directory
+      char exePath[MAX_PATH]{};
+      if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) > 0) {
+        std::string dir(exePath);
+        auto slash = dir.find_last_of("\\/");
+        if (slash != std::string::npos) {
+          std::string full = dir.substr(0, slash + 1) + config.warpDllPath;
+          LoadLibraryA(full.c_str());
+        }
+      }
+    }
+  }
+
+  if (config.enableDebugLayer) {
+    ComPtr<ID3D12Debug> debug;
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
+      debug->EnableDebugLayer();
+    }
+  }
+
+  ComPtr<IDXGIFactory6> factory;
+  checkHr(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2 failed");
+
+  ComPtr<IDXGIAdapter1> adapter;
+  if (config.useWarp) {
+    checkHr(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "EnumWarpAdapter failed");
+    info_.isWarp = true;
+  } else {
+    checkHr(factory->EnumAdapterByGpuPreference(
+                config.adapterIndex, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)),
+            "EnumAdapterByGpuPreference failed");
+    info_.isWarp = false;
+  }
+
+  DXGI_ADAPTER_DESC1 desc{};
+  adapter->GetDesc1(&desc);
+  info_.adapterName = wideToUtf8(desc.Description);
+  info_.vendorId = desc.VendorId;
+  info_.deviceId = desc.DeviceId;
+
+  checkHr(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device_)),
+          "D3D12CreateDevice failed");
+
+  D3D12_FEATURE_DATA_SHADER_MODEL sm{ D3D_SHADER_MODEL_6_10 };
+  if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)))) {
+    info_.highestShaderModel = static_cast<uint32_t>(sm.HighestShaderModel);
+  }
+
+  D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT linalg{};
+  if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, &linalg, sizeof(linalg)))) {
+    info_.linearAlgebraTier = static_cast<uint32_t>(linalg.LinearAlgebraTier);
+  }
+
+  const bool hasLinAlg =
+      (info_.highestShaderModel >= D3D_SHADER_MODEL_6_10) &&
+      (info_.linearAlgebraTier >= D3D12_LINEAR_ALGEBRA_TIER_1_0);
+
+  // Check whether Wave32 (16,16,16) or ThreadGroup (16,16,16) is supported for requested precision
+  const bool wantFp8 = (config.precision == PrecisionMode::Fp8);
+  const auto matAType = wantFp8 ? D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E4M3FN : D3D12_LINEAR_ALGEBRA_DATATYPE_UINT8;
+  const auto matBType = wantFp8 ? D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E4M3FN : D3D12_LINEAR_ALGEBRA_DATATYPE_SINT8;
+  const auto accType  = wantFp8 ? D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32       : D3D12_LINEAR_ALGEBRA_DATATYPE_SINT32;
+
+  bool supportsWave32 = false;
+  bool supportsThreadGroup = false;
+  if (hasLinAlg) {
+    auto checkWave = [&](D3D12_LINEAR_ALGEBRA_DATATYPE a, D3D12_LINEAR_ALGEBRA_DATATYPE b,
+                         D3D12_LINEAR_ALGEBRA_DATATYPE acc) {
+      D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT s{};
+      s.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_WAVE_MATRIX_MULTIPLY;
+      s.WaveMatrixMultiply.Inputs = { 32u, a, b, acc };
+      s.WaveMatrixMultiply.Shape = { 16u, 16u, 16u };
+      return SUCCEEDED(device_->CheckFeatureSupport(
+                 D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &s, sizeof(s))) &&
+             (s.WaveMatrixMultiply.SupportFlags & D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED);
+    };
+    supportsWave32 =
+        checkWave(matAType, matBType, accType) &&
+        checkWave(D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16, D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+                  D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32);
+
+    auto checkTG = [&](D3D12_LINEAR_ALGEBRA_DATATYPE a, D3D12_LINEAR_ALGEBRA_DATATYPE b,
+                       D3D12_LINEAR_ALGEBRA_DATATYPE acc) {
+      D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT s{};
+      s.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREADGROUP_MATRIX_MULTIPLY;
+      s.ThreadGroupMatrixMultiply.WaveInputs = { 16u, a, b, acc };
+      s.ThreadGroupMatrixMultiply.Shape = { 16u, 16u, 16u };
+      s.ThreadGroupMatrixMultiply.ThreadGroupSize = 32u;
+      return SUCCEEDED(device_->CheckFeatureSupport(
+                 D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &s, sizeof(s))) &&
+             (s.ThreadGroupMatrixMultiply.SupportFlags & D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED);
+    };
+    supportsThreadGroup =
+        checkTG(matAType, matBType, accType) &&
+        checkTG(D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16, D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+                D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32);
+  }
+
+  const bool canUseLinAlg = hasLinAlg && (supportsWave32 || supportsThreadGroup);
+
+  if (wantFp8 && (config.backend == BackendMode::Fallback || !canUseLinAlg)) {
+    throw std::runtime_error(
+        "PrecisionMode::Fp8 requires SM 6.10 LinearAlgebra F8_E4M3FN support on adapter '" +
+        info_.adapterName + "'");
+  }
+
+  if (config.backend == BackendMode::LinAlg) {
+    if (!canUseLinAlg) {
+      throw std::runtime_error(
+          "BackendMode::LinAlg requested, but adapter '" + info_.adapterName +
+          "' does not support 16x16x16 Wave32 or ThreadGroup LinAlg for requested precision");
+    }
+    info_.usingLinAlg = true;
+    info_.usingWaveScope = supportsWave32;
+    info_.usingFp8 = wantFp8;
+  } else if (config.backend == BackendMode::Fallback) {
+    info_.usingLinAlg = false;
+    info_.usingWaveScope = false;
+    info_.usingFp8 = false;
+  } else {
+    info_.usingLinAlg = canUseLinAlg;
+    info_.usingWaveScope = supportsWave32;
+    info_.usingFp8 = wantFp8 && canUseLinAlg;
+  }
+
+  D3D12_COMMAND_QUEUE_DESC qd{};
+  qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  checkHr(device_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)), "CreateCommandQueue failed");
+  queue_->GetTimestampFrequency(&timestampFreq_);
+
+  checkHr(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAlloc_)),
+          "CreateCommandAllocator failed");
+  checkHr(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAlloc_.Get(), nullptr,
+                                     IID_PPV_ARGS(&cmdList_)),
+          "CreateCommandList failed");
+  checkHr(cmdList_->Close(), "Initial Close failed");
+
+  checkHr(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)), "CreateFence failed");
+  fenceEvent_ = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+  if (!fenceEvent_) throw std::runtime_error("CreateEvent failed");
+
+  D3D12_QUERY_HEAP_DESC qhd{};
+  qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+  qhd.Count = 2;
+  if (SUCCEEDED(device_->CreateQueryHeap(&qhd, IID_PPV_ARGS(&queryHeap_)))) {
+    queryReadback_ = createReadbackBuffer(2 * sizeof(uint64_t));
+  }
+}
+
+GpuBuffer Dx12Context::createDefaultBuffer(uint64_t byteSize, bool allowUav,
+                                           D3D12_RESOURCE_STATES initialState) {
+  byteSize = std::max<uint64_t>(byteSize, 256);
+  byteSize = (byteSize + 255u) & ~255ull;
+
+  D3D12_HEAP_PROPERTIES hp{};
+  hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+  D3D12_RESOURCE_DESC rd{};
+  rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  rd.Width = byteSize;
+  rd.Height = 1;
+  rd.DepthOrArraySize = 1;
+  rd.MipLevels = 1;
+  rd.SampleDesc = { 1, 0 };
+  rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  rd.Flags = allowUav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+
+  GpuBuffer buf;
+  buf.size = byteSize;
+  buf.state = initialState;
+  checkHr(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initialState, nullptr,
+                                           IID_PPV_ARGS(&buf.resource)),
+          "CreateCommittedResource(DEFAULT) failed");
+  return buf;
+}
+
+GpuBuffer Dx12Context::createUploadBuffer(uint64_t byteSize) {
+  byteSize = std::max<uint64_t>(byteSize, 256);
+  byteSize = (byteSize + 255u) & ~255ull;
+
+  D3D12_HEAP_PROPERTIES hp{};
+  hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+  D3D12_RESOURCE_DESC rd{};
+  rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  rd.Width = byteSize;
+  rd.Height = 1;
+  rd.DepthOrArraySize = 1;
+  rd.MipLevels = 1;
+  rd.SampleDesc = { 1, 0 };
+  rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+  GpuBuffer buf;
+  buf.size = byteSize;
+  buf.state = D3D12_RESOURCE_STATE_GENERIC_READ;
+  checkHr(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                           D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                           IID_PPV_ARGS(&buf.resource)),
+          "CreateCommittedResource(UPLOAD) failed");
+  return buf;
+}
+
+GpuBuffer Dx12Context::createReadbackBuffer(uint64_t byteSize) {
+  byteSize = std::max<uint64_t>(byteSize, 256);
+  byteSize = (byteSize + 255u) & ~255ull;
+
+  D3D12_HEAP_PROPERTIES hp{};
+  hp.Type = D3D12_HEAP_TYPE_READBACK;
+
+  D3D12_RESOURCE_DESC rd{};
+  rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  rd.Width = byteSize;
+  rd.Height = 1;
+  rd.DepthOrArraySize = 1;
+  rd.MipLevels = 1;
+  rd.SampleDesc = { 1, 0 };
+  rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+  GpuBuffer buf;
+  buf.size = byteSize;
+  buf.state = D3D12_RESOURCE_STATE_COPY_DEST;
+  checkHr(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                           IID_PPV_ARGS(&buf.resource)),
+          "CreateCommittedResource(READBACK) failed");
+  return buf;
+}
+
+void Dx12Context::transition(GpuBuffer& buf, D3D12_RESOURCE_STATES newState) {
+  if (!buf.resource || buf.state == newState) return;
+  D3D12_RESOURCE_BARRIER b{};
+  b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  b.Transition.pResource = buf.resource.Get();
+  b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  b.Transition.StateBefore = buf.state;
+  b.Transition.StateAfter = newState;
+  cmdList_->ResourceBarrier(1, &b);
+  buf.state = newState;
+}
+
+void Dx12Context::uavBarrier(const GpuBuffer* buf) {
+  D3D12_RESOURCE_BARRIER b{};
+  b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  b.UAV.pResource = buf ? buf->resource.Get() : nullptr;
+  cmdList_->ResourceBarrier(1, &b);
+}
+
+void Dx12Context::uploadBufferSync(GpuBuffer& dst, const void* data, uint64_t byteSize) {
+  if (byteSize == 0) return;
+  auto upload = createUploadBuffer(byteSize);
+  void* mapped = nullptr;
+  checkHr(upload.resource->Map(0, nullptr, &mapped), "Map(upload) failed");
+  std::memcpy(mapped, data, static_cast<size_t>(byteSize));
+  upload.resource->Unmap(0, nullptr);
+
+  beginCommands();
+  transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
+  cmdList_->CopyBufferRegion(dst.resource.Get(), 0, upload.resource.Get(), 0, byteSize);
+  transition(dst, D3D12_RESOURCE_STATE_COMMON);
+  endCommandsAndWait();
+}
+
+void Dx12Context::zeroBuffer(GpuBuffer& dst) {
+  if (!dst.resource || dst.size == 0) return;
+  std::vector<uint8_t> zeros(static_cast<size_t>(dst.size), 0);
+  uploadBufferSync(dst, zeros.data(), dst.size);
+}
+
+void Dx12Context::readbackBufferSync(GpuBuffer& src, void* dstData, uint64_t byteSize) {
+  if (byteSize == 0) return;
+  auto rb = createReadbackBuffer(byteSize);
+  beginCommands();
+  D3D12_RESOURCE_STATES prev = src.state;
+  transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  cmdList_->CopyBufferRegion(rb.resource.Get(), 0, src.resource.Get(), 0, byteSize);
+  transition(src, prev);
+  endCommandsAndWait();
+
+  void* mapped = nullptr;
+  D3D12_RANGE range{ 0, static_cast<SIZE_T>(byteSize) };
+  checkHr(rb.resource->Map(0, &range, &mapped), "Map(readback) failed");
+  std::memcpy(dstData, mapped, static_cast<size_t>(byteSize));
+  D3D12_RANGE empty{ 0, 0 };
+  rb.resource->Unmap(0, &empty);
+}
+
+ComPtr<ID3D12RootSignature> Dx12Context::createComputeRootSignature(
+    uint32_t numSrvs, uint32_t numUavs, uint32_t num32BitConsts) {
+  std::vector<D3D12_ROOT_PARAMETER1> params;
+  // Parameter 0: root constants at b0
+  if (num32BitConsts > 0) {
+    D3D12_ROOT_PARAMETER1 p{};
+    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p.Constants.ShaderRegister = 0;
+    p.Constants.RegisterSpace = 0;
+    p.Constants.Num32BitValues = num32BitConsts;
+    p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params.push_back(p);
+  }
+  // SRVs t0..t(numSrvs-1)
+  for (uint32_t i = 0; i < numSrvs; ++i) {
+    D3D12_ROOT_PARAMETER1 p{};
+    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    p.Descriptor.ShaderRegister = i;
+    p.Descriptor.RegisterSpace = 0;
+    p.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+    p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params.push_back(p);
+  }
+  // UAVs u0..u(numUavs-1)
+  for (uint32_t i = 0; i < numUavs; ++i) {
+    D3D12_ROOT_PARAMETER1 p{};
+    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    p.Descriptor.ShaderRegister = i;
+    p.Descriptor.RegisterSpace = 0;
+    p.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+    p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params.push_back(p);
+  }
+
+  D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsd{};
+  rsd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+  rsd.Desc_1_1.NumParameters = static_cast<UINT>(params.size());
+  rsd.Desc_1_1.pParameters = params.data();
+  rsd.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+  ComPtr<ID3DBlob> sigBlob, errBlob;
+  HRESULT hr = D3D12SerializeVersionedRootSignature(&rsd, &sigBlob, &errBlob);
+  if (FAILED(hr)) {
+    std::string err = errBlob ? std::string(static_cast<const char*>(errBlob->GetBufferPointer()),
+                                            errBlob->GetBufferSize())
+                              : "";
+    throw std::runtime_error("D3D12SerializeVersionedRootSignature failed: " + err);
+  }
+
+  ComPtr<ID3D12RootSignature> rs;
+  checkHr(device_->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+                                       IID_PPV_ARGS(&rs)),
+          "CreateRootSignature failed");
+  return rs;
+}
+
+ComPtr<ID3D12PipelineState> Dx12Context::createComputePsoFromFile(
+    ID3D12RootSignature* rs, const std::string& dxilPath) {
+  auto dxil = readBinaryFile(dxilPath);
+  D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+  desc.pRootSignature = rs;
+  desc.CS = { dxil.data(), dxil.size() };
+
+  ComPtr<ID3D12PipelineState> pso;
+  checkHr(device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)),
+          ("CreateComputePipelineState failed for " + dxilPath).c_str());
+  return pso;
+}
+
+void Dx12Context::beginCommands() {
+  checkHr(cmdAlloc_->Reset(), "CommandAllocator::Reset failed");
+  checkHr(cmdList_->Reset(cmdAlloc_.Get(), nullptr), "CommandList::Reset failed");
+  if (queryHeap_) {
+    cmdList_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+  }
+}
+
+double Dx12Context::endCommandsAndWait() {
+  if (queryHeap_) {
+    cmdList_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+    cmdList_->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2,
+                               queryReadback_.resource.Get(), 0);
+  }
+  checkHr(cmdList_->Close(), "CommandList::Close failed");
+
+  LARGE_INTEGER t0{}, t1{}, freq{};
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&t0);
+
+  ID3D12CommandList* lists[] = { cmdList_.Get() };
+  queue_->ExecuteCommandLists(1, lists);
+
+  fenceValue_++;
+  checkHr(queue_->Signal(fence_.Get(), fenceValue_), "Queue::Signal failed");
+  if (fence_->GetCompletedValue() < fenceValue_) {
+    checkHr(fence_->SetEventOnCompletion(fenceValue_, fenceEvent_), "SetEventOnCompletion failed");
+    WaitForSingleObject(fenceEvent_, INFINITE);
+  }
+  QueryPerformanceCounter(&t1);
+
+  if (queryHeap_ && timestampFreq_ > 0) {
+    uint64_t ts[2]{};
+    void* p = nullptr;
+    D3D12_RANGE range{ 0, sizeof(ts) };
+    if (SUCCEEDED(queryReadback_.resource->Map(0, &range, &p))) {
+      std::memcpy(ts, p, sizeof(ts));
+      D3D12_RANGE empty{ 0, 0 };
+      queryReadback_.resource->Unmap(0, &empty);
+      if (ts[1] > ts[0]) {
+        return static_cast<double>(ts[1] - ts[0]) * 1000.0 / static_cast<double>(timestampFreq_);
+      }
+    }
+  }
+  return static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+}
+
+} // namespace oidn3_dx12

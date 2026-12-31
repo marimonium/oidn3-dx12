@@ -1,0 +1,796 @@
+#include "oidn3_dx12.h"
+#include "dx12_context.h"
+#include "tza_loader.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace oidn3_dx12 {
+
+namespace {
+
+inline uint32_t roundUp(uint32_t v, uint32_t align) {
+  return ((v + align - 1u) / align) * align;
+}
+
+inline uint32_t ceilDiv(uint32_t a, uint32_t b) {
+  return (a + b - 1u) / b;
+}
+
+float computePuNormScale() {
+  constexpr float y = 65504.0f;
+  constexpr float e = 1.92653254e-01f;
+  constexpr float f = 6.26026094e-03f;
+  constexpr float g = 9.98620152e-01f;
+  float xMax = e * std::log(y + f) + g;
+  return 1.0f / xMax;
+}
+
+struct ConvWeightsGpu {
+  GpuBuffer weight;
+  GpuBuffer scale;
+  GpuBuffer bias;
+  uint32_t IC = 0;
+  uint32_t OC = 0;
+  uint32_t OCPadded = 0;
+  float residualScale = 0.0f;
+  bool valid = false;
+};
+
+struct BlockWeightsGpu {
+  ConvWeightsGpu spat;
+  ConvWeightsGpu expd;
+  ConvWeightsGpu proj;
+  ConvWeightsGpu fe;
+  uint32_t featC = 0;
+  uint32_t featCPadded = 0;
+};
+
+// Constant buffer structs matching HLSL cbuffers bit-for-bit
+struct AutoexposureCB {
+  uint32_t imgW, imgH, imgC, numBinsW, numBinsH, numBins, groupCount;
+  float smoothingWeight;
+};
+
+struct DisocclusionCB {
+  uint32_t srcW, srcH, hwDepth, _pad0;
+  float jitterX, jitterY, prevJitterX, prevJitterY;
+  float motionScaleX, motionScaleY, disoccThreshold, depthM22;
+  float depthM32, _pad1, _pad2, _pad3;
+};
+
+struct EmbedCB {
+  uint32_t imgW, imgH, srcW, srcH, tileW, tileH, imgC, inCPadded;
+  uint32_t temporal, hasAlbedo, hasNormal, useAutoExp;
+  float fixedExposure, normScale, jitterX, jitterY;
+  float invScaleX, invScaleY, upscaleX, upscaleY;
+  float motionScaleX, motionScaleY;
+  uint32_t _pad0, _pad1;
+};
+
+struct Conv3x3CB {
+  uint32_t H, W, IC, OC, hasUpSrc, upH, upW, _pad0;
+};
+
+struct Conv1x1CB {
+  uint32_t H, W, IC, OC, OCPadded, mode, featCPadded;
+  float resScale;
+};
+
+struct PyramidCB {
+  uint32_t imgW, imgH, srcW, srcH, tileW, tileH, imgC, temporal;
+  uint32_t featCPadded, dstW, dstH;
+  float accumScale, jitterX, jitterY, invScaleX, invScaleY;
+};
+
+struct OutputFilterCB {
+  uint32_t fineW, fineH, coarseW, coarseH;
+  uint32_t imgW, imgH, imgC, K;
+  uint32_t featCPadded, hasCoarse, isFinest, storeHistory;
+};
+
+} // namespace
+
+struct Denoiser::Impl {
+  Dx12Context ctx;
+  FilterMode mode = FilterMode::Spatial;
+  uint32_t filterK = 5;
+  float accumScale = 1.0f;
+  float disoccThreshold = 0.0125f;
+  float puNormScale = computePuNormScale();
+
+  // Pipelines & Root Signatures
+  ComPtr<ID3D12RootSignature> rsAutoExp, rsDisocc, rsEmbed, rsConv3x3, rsConv1x1, rsPyramid, rsOutput;
+  ComPtr<ID3D12PipelineState> psoAutoExpDown, psoAutoExpRed, psoAutoExpFinal;
+  ComPtr<ID3D12PipelineState> psoDisocc;
+  ComPtr<ID3D12PipelineState> psoEmbed;
+  ComPtr<ID3D12PipelineState> psoConv3x3;
+  ComPtr<ID3D12PipelineState> psoConv1x1;
+  ComPtr<ID3D12PipelineState> psoMaxPool;
+  ComPtr<ID3D12PipelineState> psoPyrL0, psoPyrDown;
+  ComPtr<ID3D12PipelineState> psoOutputFilter;
+
+  // Weights
+  uint32_t embedInC = 0;
+  uint32_t embedInCPadded = 16;
+  GpuBuffer embedWeightA, embedBiasA, embedWeightB, embedBiasB;
+  BlockWeightsGpu enc0, enc1, enc2, enc3, enc4a, enc4b, dec3, dec2, dec1, dec0;
+
+  // Resolution-dependent working buffers
+  uint32_t allocImgW = 0, allocImgH = 0, allocSrcW = 0, allocSrcH = 0, allocImgC = 0;
+  uint32_t tileW = 0, tileH = 0;
+
+  GpuBuffer dummyBuf;
+  // Input staging buffers
+  GpuBuffer bufColor, bufAlbedo, bufSpecAlbedo, bufNormal, bufRoughness, bufDepth, bufMotion;
+  GpuBuffer bufOutput;
+
+  // Autoexposure buffers
+  GpuBuffer bufAeBins, bufAeSums, bufAeCounts, bufAeResult;
+
+  // Temporal recurrence buffers
+  GpuBuffer bufDilatedMDS, bufPrevDepthA, bufPrevDepthB;
+  GpuBuffer bufHistOutput, bufHistHidden, bufWarpedPrev, bufWarpedHid;
+  int frameIndex = 0;
+  float prevJitterX = 0.0f, prevJitterY = 0.0f;
+  bool prevAutoExp = false;
+
+  // U-Net activation & feature buffers
+  GpuBuffer bufSkip0, bufSkip1, bufSkip2, bufSkip3;
+  GpuBuffer bufEnc3Out, bufEnc4aOut, bufEnc4bOut;
+  GpuBuffer bufDec3Out, bufDec2Out, bufDec1Out;
+  GpuBuffer bufTmpSpat, bufTmpExpd, bufTmpProj;
+  GpuBuffer bufFe[5];
+  GpuBuffer bufPyr[5];
+  GpuBuffer bufFilt[5];
+
+  void uploadConv(ConvWeightsGpu& dst, const TzaArchive& tza, const std::string& prefix,
+                  bool is3x3, bool hasResidual) {
+    const auto& w = tza.get(prefix + ".weight");
+    const auto& s = tza.get(prefix + ".scale");
+    const auto& b = tza.get(prefix + ".bias");
+    dst.OC = static_cast<uint32_t>(w.dims[0]);
+    dst.IC = static_cast<uint32_t>(w.dims[1]);
+    dst.OCPadded = roundUp(dst.OC, 16u);
+    dst.valid = true;
+
+    if (ctx.info().usingFp8) {
+      std::vector<uint8_t> wPack = is3x3 ? repackWeight3x3Fp8(w, static_cast<int>(dst.OCPadded))
+                                         : repackWeight1x1Fp8(w, static_cast<int>(dst.OCPadded));
+      dst.weight = ctx.createDefaultBuffer(wPack.size(), false);
+      ctx.uploadBufferSync(dst.weight, wPack.data(), wPack.size());
+    } else {
+      std::vector<int8_t> wPack = is3x3 ? repackWeight3x3I8(w, static_cast<int>(dst.OCPadded))
+                                        : repackWeight1x1I8(w, static_cast<int>(dst.OCPadded));
+      dst.weight = ctx.createDefaultBuffer(wPack.size(), false);
+      ctx.uploadBufferSync(dst.weight, wPack.data(), wPack.size());
+    }
+    auto sPad = padFloat1D(s, static_cast<int>(dst.OCPadded));
+    auto bPad = padFloat1D(b, static_cast<int>(dst.OCPadded));
+
+    dst.scale  = ctx.createDefaultBuffer(sPad.size() * sizeof(float), false);
+    dst.bias   = ctx.createDefaultBuffer(bPad.size() * sizeof(float), false);
+    ctx.uploadBufferSync(dst.scale,  sPad.data(),  sPad.size() * sizeof(float));
+    ctx.uploadBufferSync(dst.bias,   bPad.data(),  bPad.size() * sizeof(float));
+
+    if (hasResidual) {
+      dst.residualScale = tza.getScalarFloat(prefix + ".residual_scale", 1.0f);
+    }
+  }
+
+  void uploadBlock(BlockWeightsGpu& blk, const TzaArchive& tza, const std::string& name,
+                   bool hasExpd, bool hasProj, bool hasFe) {
+    uploadConv(blk.spat, tza, name + ".spat_conv", true, false);
+    if (hasExpd) uploadConv(blk.expd, tza, name + ".expd_conv", false, false);
+    if (hasProj) uploadConv(blk.proj, tza, name + ".proj_conv", false, true);
+    if (hasFe) {
+      uploadConv(blk.fe, tza, name + ".fe_conv", false, false);
+      blk.featC = blk.fe.OC / 4u;
+      blk.featCPadded = roundUp(blk.featC, 4u);
+    }
+  }
+
+  void init(const DeviceConfig& config, FilterMode filterMode, const std::string& tzaPath) {
+    mode = filterMode;
+    filterK = (mode == FilterMode::Temporal) ? 3u : 5u;
+
+    ctx.init(config);
+    dummyBuf = ctx.createDefaultBuffer(256, true);
+    ctx.zeroBuffer(dummyBuf);
+
+    const std::string dir = config.shaderDir + "/";
+    const bool useLinAlg = ctx.info().usingLinAlg;
+    const std::string precTag = ctx.info().usingFp8 ? "_fp8" : "";
+    const std::string laSuffix = "_linalg" + precTag + (ctx.info().usingWaveScope ? "_wave.dxil" : "_tg.dxil");
+
+    // Root signatures (exact match with HLSL bindings)
+    rsAutoExp = ctx.createComputeRootSignature(1, 4, sizeof(AutoexposureCB) / 4);
+    rsDisocc  = ctx.createComputeRootSignature(3, 2, sizeof(DisocclusionCB) / 4);
+    rsEmbed   = ctx.createComputeRootSignature(14, 3, sizeof(EmbedCB) / 4);
+    rsConv3x3 = ctx.createComputeRootSignature(5, 1, sizeof(Conv3x3CB) / 4);
+    rsConv1x1 = ctx.createComputeRootSignature(5, 1, sizeof(Conv1x1CB) / 4);
+    rsPyramid = ctx.createComputeRootSignature(5, 2, sizeof(PyramidCB) / 4);
+    rsOutput  = ctx.createComputeRootSignature(3, 3, sizeof(OutputFilterCB) / 4);
+
+    psoAutoExpDown  = ctx.createComputePsoFromFile(rsAutoExp.Get(), dir + "autoexposure_downsample.dxil");
+    psoAutoExpRed   = ctx.createComputePsoFromFile(rsAutoExp.Get(), dir + "autoexposure_reduce.dxil");
+    psoAutoExpFinal = ctx.createComputePsoFromFile(rsAutoExp.Get(), dir + "autoexposure_reduce_final.dxil");
+    psoDisocc       = ctx.createComputePsoFromFile(rsDisocc.Get(),  dir + "disocclusion.dxil");
+    psoEmbed        = ctx.createComputePsoFromFile(rsEmbed.Get(),
+                                                   dir + (useLinAlg ? ("embed" + laSuffix) : "embed_fallback.dxil"));
+    psoConv3x3      = ctx.createComputePsoFromFile(rsConv3x3.Get(),
+                                                   dir + (useLinAlg ? ("conv3x3" + laSuffix) : "conv3x3_fallback.dxil"));
+    psoConv1x1      = ctx.createComputePsoFromFile(rsConv1x1.Get(),
+                                                   dir + (useLinAlg ? ("conv1x1" + laSuffix) : "conv1x1_fallback.dxil"));
+    psoMaxPool      = ctx.createComputePsoFromFile(rsConv1x1.Get(), dir + "maxpool2x2.dxil");
+    psoPyrL0        = ctx.createComputePsoFromFile(rsPyramid.Get(), dir + "pyramid_level0.dxil");
+    psoPyrDown      = ctx.createComputePsoFromFile(rsPyramid.Get(), dir + "pyramid_downsample.dxil");
+    psoOutputFilter = ctx.createComputePsoFromFile(rsOutput.Get(),  dir + "output_filter.dxil");
+
+    // Load TZA weights
+    TzaArchive tza = loadTzaFile(tzaPath);
+    if (mode == FilterMode::Temporal) {
+      accumScale = tza.getScalarFloat("accum_scale", 1.0f);
+      disoccThreshold = tza.getScalarFloat("disocclusion_threshold", 0.0125f);
+    }
+
+    const auto& wA = tza.get("embed.conv_a.weight");
+    const auto& bA = tza.get("embed.conv_a.bias");
+    const auto& wB = tza.get("embed.conv_b.weight");
+    const auto& bB = tza.get("embed.conv_b.bias");
+
+    embedInC = static_cast<uint32_t>(wA.dims[1]);
+    embedInCPadded = roundUp(embedInC, 16u);
+    auto wAPack = repackWeight1x1F16(wA, static_cast<int>(embedInCPadded), 64);
+    auto wBPack = repackWeight1x1F16(wB, 64, 32);
+
+    embedWeightA = ctx.createDefaultBuffer(wAPack.size() * sizeof(uint16_t), false);
+    embedBiasA   = ctx.createDefaultBuffer(bA.bytes.size(), false);
+    embedWeightB = ctx.createDefaultBuffer(wBPack.size() * sizeof(uint16_t), false);
+    embedBiasB   = ctx.createDefaultBuffer(bB.bytes.size(), false);
+    ctx.uploadBufferSync(embedWeightA, wAPack.data(), wAPack.size() * sizeof(uint16_t));
+    ctx.uploadBufferSync(embedBiasA,   bA.bytes.data(), bA.bytes.size());
+    ctx.uploadBufferSync(embedWeightB, wBPack.data(), wBPack.size() * sizeof(uint16_t));
+    ctx.uploadBufferSync(embedBiasB,   bB.bytes.data(), bB.bytes.size());
+
+    uploadBlock(enc0,  tza, "enc0",  true,  true,  false);
+    uploadBlock(enc1,  tza, "enc1",  true,  true,  false);
+    uploadBlock(enc2,  tza, "enc2",  true,  true,  false);
+    uploadBlock(enc3,  tza, "enc3",  true,  true,  false);
+    uploadBlock(enc4a, tza, "enc4a", false, false, false);
+    uploadBlock(enc4b, tza, "enc4b", false, false, true);
+    uploadBlock(dec3,  tza, "dec3",  true,  true,  true);
+    uploadBlock(dec2,  tza, "dec2",  true,  true,  true);
+    uploadBlock(dec1,  tza, "dec1",  true,  true,  true);
+    uploadBlock(dec0,  tza, "dec0",  true,  false, true);
+
+    bufAeResult = ctx.createDefaultBuffer(sizeof(float), true);
+    float initExp = 1.0f;
+    ctx.uploadBufferSync(bufAeResult, &initExp, sizeof(float));
+  }
+
+  void ensureBuffers(uint32_t imgW, uint32_t imgH, uint32_t srcW, uint32_t srcH, uint32_t imgC) {
+    if (imgW == allocImgW && imgH == allocImgH && srcW == allocSrcW && srcH == allocSrcH && imgC == allocImgC)
+      return;
+
+    allocImgW = imgW; allocImgH = imgH;
+    allocSrcW = srcW; allocSrcH = srcH;
+    allocImgC = imgC;
+
+    tileH = roundUp(imgH, 32u);
+    tileW = std::max(roundUp(imgW, 32u), 64u);
+
+    const uint64_t srcPix = static_cast<uint64_t>(srcW) * srcH;
+    const uint64_t dstPix = static_cast<uint64_t>(imgW) * imgH;
+
+    bufColor  = ctx.createDefaultBuffer(srcPix * imgC * sizeof(float), false);
+    bufAlbedo = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
+    bufNormal = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
+    bufOutput = ctx.createDefaultBuffer(dstPix * imgC * sizeof(float), true);
+
+    // Autoexposure scratch
+    uint32_t binsW = ceilDiv(srcW, 16u);
+    uint32_t binsH = ceilDiv(srcH, 16u);
+    uint32_t numBins = binsW * binsH;
+    uint32_t aeGroups = std::min(ceilDiv(numBins, 256u), 256u);
+    bufAeBins   = ctx.createDefaultBuffer(numBins * sizeof(float), true);
+    bufAeSums   = ctx.createDefaultBuffer(aeGroups * sizeof(float), true);
+    bufAeCounts = ctx.createDefaultBuffer(aeGroups * sizeof(int32_t), true);
+
+    if (mode == FilterMode::Temporal) {
+      bufSpecAlbedo = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
+      bufRoughness  = ctx.createDefaultBuffer(srcPix * 1 * sizeof(float), false);
+      bufDepth      = ctx.createDefaultBuffer(srcPix * 1 * sizeof(float), false);
+      bufMotion     = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
+
+      bufDilatedMDS = ctx.createDefaultBuffer(srcPix * 4 * sizeof(float), true);
+      bufPrevDepthA = ctx.createDefaultBuffer(srcPix * sizeof(float), true);
+      bufPrevDepthB = ctx.createDefaultBuffer(srcPix * sizeof(float), true);
+      bufHistOutput = ctx.createDefaultBuffer(dstPix * 4 * sizeof(float), true);
+      bufHistHidden = ctx.createDefaultBuffer(dstPix * 4 * sizeof(float), true);
+      bufWarpedPrev = ctx.createDefaultBuffer(dstPix * 4 * sizeof(float), true);
+      bufWarpedHid  = ctx.createDefaultBuffer(dstPix * 4 * sizeof(float), true);
+    }
+
+    // U-Net level sizes (add 16 extra padding pixels to every U8 activation buffer so 16x16 Matrix::Load never reads OOB)
+    auto makeActBuf = [&](uint32_t h, uint32_t w, uint32_t c) {
+      uint64_t bytes = (static_cast<uint64_t>(h) * w + 16ull) * c;
+      auto b = ctx.createDefaultBuffer(bytes, true);
+      ctx.zeroBuffer(b);
+      return b;
+    };
+
+    uint32_t h0 = tileH >> 1, w0 = tileW >> 1;
+    uint32_t h1 = h0 >> 1,    w1 = w0 >> 1;
+    uint32_t h2 = h1 >> 1,    w2 = w1 >> 1;
+    uint32_t h3 = h2 >> 1,    w3 = w2 >> 1;
+    uint32_t h4 = h3 >> 1,    w4 = w3 >> 1;
+
+    bufSkip0    = makeActBuf(h0, w0, 128);
+    bufSkip1    = makeActBuf(h1, w1, enc0.proj.OC);
+    bufSkip2    = makeActBuf(h2, w2, enc1.proj.OC);
+    bufSkip3    = makeActBuf(h3, w3, enc2.proj.OC);
+    bufEnc3Out  = makeActBuf(h4, w4, enc3.proj.OC);
+    bufEnc4aOut = makeActBuf(h4, w4, enc4a.spat.OC);
+    bufEnc4bOut = makeActBuf(h4, w4, enc4b.spat.OC);
+    bufDec3Out  = makeActBuf(h3, w3, dec3.proj.OC);
+    bufDec2Out  = makeActBuf(h2, w2, dec2.proj.OC);
+    bufDec1Out  = makeActBuf(h1, w1, dec1.proj.OC);
+
+    // Scratch buffers sized for largest level (L0: h0 x w0)
+    bufTmpSpat = makeActBuf(h0, w0, 192);
+    bufTmpExpd = makeActBuf(h0, w0, 256);
+    bufTmpProj = makeActBuf(h0, w0, 128);
+
+    // E3M4 feature buffers & FP16 pyramid/filter buffers at all 5 levels
+    const uint32_t fePads[5] = { dec0.featCPadded, dec1.featCPadded, dec2.featCPadded, dec3.featCPadded, enc4b.featCPadded };
+    for (int lvl = 0; lvl < 5; ++lvl) {
+      uint32_t lh = tileH >> lvl;
+      uint32_t lw = tileW >> lvl;
+      bufFe[lvl]   = ctx.createDefaultBuffer(static_cast<uint64_t>(lh) * lw * fePads[lvl], true);
+      bufPyr[lvl]  = ctx.createDefaultBuffer(static_cast<uint64_t>(lh) * lw * 4 * sizeof(float), true);
+      bufFilt[lvl] = ctx.createDefaultBuffer(static_cast<uint64_t>(lh) * lw * 4 * sizeof(float), true);
+    }
+
+    resetHistory();
+  }
+
+  void resetHistory() {
+    frameIndex = 0;
+    prevJitterX = 0.0f;
+    prevJitterY = 0.0f;
+    prevAutoExp = false;
+  }
+
+  void dispatchConv3x3(GpuBuffer& src, GpuBuffer* upSrc, const ConvWeightsGpu& w, GpuBuffer& dst,
+                       uint32_t H, uint32_t W, uint32_t upH, uint32_t upW) {
+    auto* cmd = ctx.cmdList();
+    ctx.transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (upSrc) ctx.transition(*upSrc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ctx.transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    Conv3x3CB cb{ H, W, w.IC, w.OC, upSrc ? 1u : 0u, upH, upW, 0u };
+    cmd->SetComputeRootSignature(rsConv3x3.Get());
+    cmd->SetPipelineState(psoConv3x3.Get());
+    cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
+    cmd->SetComputeRootShaderResourceView(1, src.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(2, upSrc ? upSrc->gpuAddress() : dummyBuf.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(3, w.weight.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(4, w.scale.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(5, w.bias.gpuAddress());
+    cmd->SetComputeRootUnorderedAccessView(6, dst.gpuAddress());
+
+    if (ctx.info().usingLinAlg) {
+      cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OC, 16u), 1);
+    } else {
+      uint32_t totalThreads = H * W * (w.OC >> 2);
+      cmd->Dispatch(ceilDiv(totalThreads, 64u), 1, 1);
+    }
+    ctx.uavBarrier(&dst);
+  }
+
+  void dispatchConv1x1(GpuBuffer& src, GpuBuffer* res, const ConvWeightsGpu& w, GpuBuffer& dst,
+                       uint32_t H, uint32_t W, uint32_t convMode, uint32_t featCPadded) {
+    auto* cmd = ctx.cmdList();
+    ctx.transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (res) ctx.transition(*res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ctx.transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    Conv1x1CB cb{ H, W, w.IC, w.OC, w.OCPadded, convMode, featCPadded, w.residualScale };
+    cmd->SetComputeRootSignature(rsConv1x1.Get());
+    cmd->SetPipelineState(psoConv1x1.Get());
+    cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
+    cmd->SetComputeRootShaderResourceView(1, src.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(2, res ? res->gpuAddress() : dummyBuf.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(3, w.weight.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(4, w.scale.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(5, w.bias.gpuAddress());
+    cmd->SetComputeRootUnorderedAccessView(6, dst.gpuAddress());
+
+    if (ctx.info().usingLinAlg) {
+      cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OCPadded, 16u), 1);
+    } else {
+      uint32_t totalThreads = (convMode == 2u) ? (H * W * (featCPadded >> 2)) : (H * W * (w.OC >> 2));
+      cmd->Dispatch(ceilDiv(totalThreads, 64u), 1, 1);
+    }
+    ctx.uavBarrier(&dst);
+  }
+
+  void dispatchMaxPool2x2(GpuBuffer& src, GpuBuffer& dst, uint32_t H, uint32_t W, uint32_t OC) {
+    auto* cmd = ctx.cmdList();
+    ctx.transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ctx.transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    Conv1x1CB cb{ H, W, OC, OC, OC, 0u, 0u, 0.0f };
+    cmd->SetComputeRootSignature(rsConv1x1.Get());
+    cmd->SetPipelineState(psoMaxPool.Get());
+    cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
+    cmd->SetComputeRootShaderResourceView(1, src.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(2, dummyBuf.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(3, dummyBuf.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(4, dummyBuf.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(5, dummyBuf.gpuAddress());
+    cmd->SetComputeRootUnorderedAccessView(6, dst.gpuAddress());
+
+    uint32_t totalOut = (H >> 1) * (W >> 1) * (OC >> 2);
+    cmd->Dispatch(ceilDiv(totalOut, 64u), 1, 1);
+    ctx.uavBarrier(&dst);
+  }
+
+  void runEncBlock(const BlockWeightsGpu& blk, GpuBuffer& in, GpuBuffer& outPooled, uint32_t H, uint32_t W) {
+    dispatchConv3x3(in, nullptr, blk.spat, bufTmpSpat, H, W, 0, 0);
+    dispatchConv1x1(bufTmpSpat, nullptr, blk.expd, bufTmpExpd, H, W, 0u, 0u);
+    dispatchConv1x1(bufTmpExpd, &bufTmpSpat, blk.proj, bufTmpProj, H, W, 1u, 0u);
+    dispatchMaxPool2x2(bufTmpProj, outPooled, H, W, blk.proj.OC);
+  }
+
+  void runDecBlock(const BlockWeightsGpu& blk, GpuBuffer& skip, GpuBuffer& upSrc,
+                   GpuBuffer* outTensor, GpuBuffer& outFe, uint32_t H, uint32_t W) {
+    dispatchConv3x3(skip, &upSrc, blk.spat, bufTmpSpat, H, W, H >> 1, W >> 1);
+    dispatchConv1x1(bufTmpSpat, nullptr, blk.expd, bufTmpExpd, H, W, 0u, 0u);
+    if (blk.proj.valid && outTensor) {
+      dispatchConv1x1(bufTmpExpd, &bufTmpSpat, blk.proj, *outTensor, H, W, 1u, 0u);
+      dispatchConv1x1(*outTensor, nullptr, blk.fe, outFe, H, W, 2u, blk.featCPadded);
+    } else {
+      // dec0: feature head replaces projection
+      dispatchConv1x1(bufTmpExpd, nullptr, blk.fe, outFe, H, W, 2u, blk.featCPadded);
+    }
+  }
+
+  double execute(const FrameInputs& inputs, const ImageView& output) {
+    if (!inputs.color.valid() || !output.valid())
+      throw std::invalid_argument("color and output images are required");
+    if (inputs.color.channels != output.channels || inputs.color.channels < 1 || inputs.color.channels > 4)
+      throw std::invalid_argument("invalid or mismatched image channels");
+
+    const uint32_t srcW = static_cast<uint32_t>(inputs.color.width);
+    const uint32_t srcH = static_cast<uint32_t>(inputs.color.height);
+    const uint32_t imgW = static_cast<uint32_t>(output.width);
+    const uint32_t imgH = static_cast<uint32_t>(output.height);
+    const uint32_t imgC = static_cast<uint32_t>(output.channels);
+
+    ensureBuffers(imgW, imgH, srcW, srcH, imgC);
+
+    if (inputs.resetHistory) resetHistory();
+
+    // Upload per-frame host inputs
+    const uint64_t srcPix = static_cast<uint64_t>(srcW) * srcH;
+    ctx.uploadBufferSync(bufColor, inputs.color.data, srcPix * imgC * sizeof(float));
+    if (inputs.albedo.valid())
+      ctx.uploadBufferSync(bufAlbedo, inputs.albedo.data, srcPix * 3 * sizeof(float));
+    if (inputs.normal.valid())
+      ctx.uploadBufferSync(bufNormal, inputs.normal.data, srcPix * 3 * sizeof(float));
+
+    if (mode == FilterMode::Temporal) {
+      if (!inputs.albedo.valid() || !inputs.specularAlbedo.valid() || !inputs.normal.valid() ||
+          !inputs.roughness.valid() || !inputs.depth.valid() || !inputs.motionBack.valid()) {
+        throw std::invalid_argument("Temporal mode requires diffuseAlbedo, specularAlbedo, normal, roughness, depth, and motionBack");
+      }
+      ctx.uploadBufferSync(bufSpecAlbedo, inputs.specularAlbedo.data, srcPix * 3 * sizeof(float));
+      ctx.uploadBufferSync(bufRoughness,  inputs.roughness.data,      srcPix * 1 * sizeof(float));
+      ctx.uploadBufferSync(bufDepth,      inputs.depth.data,          srcPix * 1 * sizeof(float));
+      ctx.uploadBufferSync(bufMotion,     inputs.motionBack.data,     srcPix * 3 * sizeof(float));
+
+      if (frameIndex == 0) {
+        ctx.zeroBuffer(bufHistOutput);
+        ctx.zeroBuffer(bufHistHidden);
+        ctx.zeroBuffer(bufPrevDepthA);
+        ctx.zeroBuffer(bufPrevDepthB);
+      }
+    }
+
+    const bool hasFixedExp = inputs.exposure.has_value() && !std::isnan(inputs.exposure.value());
+    const float invScaleX = static_cast<float>(srcW) / static_cast<float>(imgW);
+    const float invScaleY = static_cast<float>(srcH) / static_cast<float>(imgH);
+    const float upscaleX  = static_cast<float>(imgW) / static_cast<float>(srcW);
+    const float upscaleY  = static_cast<float>(imgH) / static_cast<float>(srcH);
+    const float frameMotionScaleX = (mode == FilterMode::Temporal && frameIndex > 0) ? inputs.motionScaleX : 0.0f;
+    const float frameMotionScaleY = (mode == FilterMode::Temporal && frameIndex > 0) ? inputs.motionScaleY : 0.0f;
+    const float frameAccumScale   = (mode == FilterMode::Temporal && frameIndex > 0) ? accumScale : 0.0f;
+    const float frameDisoccThresh = (mode == FilterMode::Temporal && frameIndex > 0) ? disoccThreshold : 0.0f;
+
+    ctx.beginCommands();
+    auto* cmd = ctx.cmdList();
+
+    // 1. Autoexposure
+    if (!hasFixedExp) {
+      uint32_t binsW = ceilDiv(srcW, 16u);
+      uint32_t binsH = ceilDiv(srcH, 16u);
+      uint32_t numBins = binsW * binsH;
+      uint32_t aeGroups = std::min(ceilDiv(numBins, 256u), 256u);
+      float smooth = (mode == FilterMode::Temporal && prevAutoExp) ? 0.05f : 1.0f;
+
+      ctx.transition(bufColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.transition(bufAeBins, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.transition(bufAeSums, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.transition(bufAeCounts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.transition(bufAeResult, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+      AutoexposureCB cb{ srcW, srcH, imgC, binsW, binsH, numBins, aeGroups, smooth };
+      cmd->SetComputeRootSignature(rsAutoExp.Get());
+      cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
+      cmd->SetComputeRootShaderResourceView(1, bufColor.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(2, bufAeBins.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(3, bufAeSums.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(4, bufAeCounts.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(5, bufAeResult.gpuAddress());
+
+      cmd->SetPipelineState(psoAutoExpDown.Get());
+      cmd->Dispatch(ceilDiv(binsW, 8u), ceilDiv(binsH, 8u), 1);
+      ctx.uavBarrier(&bufAeBins);
+
+      cmd->SetPipelineState(psoAutoExpRed.Get());
+      cmd->Dispatch(aeGroups, 1, 1);
+      ctx.uavBarrier();
+
+      cmd->SetPipelineState(psoAutoExpFinal.Get());
+      cmd->Dispatch(1, 1, 1);
+      ctx.uavBarrier(&bufAeResult);
+    }
+
+    // 2. Disocclusion (Temporal only)
+    if (mode == FilterMode::Temporal) {
+      bool even = (frameIndex % 2 == 0);
+      GpuBuffer& prevDepthRead  = even ? bufPrevDepthA : bufPrevDepthB;
+      GpuBuffer& prevDepthWrite = even ? bufPrevDepthB : bufPrevDepthA;
+
+      float m22 = 0.0f, m32 = 0.0f;
+      if (inputs.hwDepth) {
+        float revM22 = std::isinf(inputs.cameraFar) ? 0.0f : (inputs.cameraNear / (inputs.cameraNear - inputs.cameraFar));
+        float revM32 = std::isinf(inputs.cameraFar) ? inputs.cameraNear : (inputs.cameraNear * inputs.cameraFar / (inputs.cameraFar - inputs.cameraNear));
+        m22 = inputs.invertedDepth ? revM22 : (1.0f - revM22);
+        m32 = inputs.invertedDepth ? revM32 : -revM32;
+      }
+
+      ctx.transition(bufMotion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.transition(bufDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.transition(prevDepthRead, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.transition(bufDilatedMDS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.transition(prevDepthWrite, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+      DisocclusionCB cb{
+        srcW, srcH, inputs.hwDepth ? 1u : 0u, 0u,
+        inputs.jitterX, inputs.jitterY, prevJitterX, prevJitterY,
+        frameMotionScaleX, frameMotionScaleY, frameDisoccThresh, m22,
+        m32, 0.0f, 0.0f, 0.0f
+      };
+      cmd->SetComputeRootSignature(rsDisocc.Get());
+      cmd->SetPipelineState(psoDisocc.Get());
+      cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
+      cmd->SetComputeRootShaderResourceView(1, bufMotion.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(2, bufDepth.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(3, prevDepthRead.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(4, bufDilatedMDS.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(5, prevDepthWrite.gpuAddress());
+      cmd->Dispatch(ceilDiv(srcW, 8u), ceilDiv(srcH, 8u), 1);
+      ctx.uavBarrier();
+    }
+
+    // 3. InputEmbed (SM 6.10 LinearAlgebra or Fallback)
+    {
+      ctx.transition(bufColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.transition(bufAlbedo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.transition(bufNormal, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.transition(bufAeResult, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.transition(bufSkip0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      if (mode == FilterMode::Temporal) {
+        ctx.transition(bufSpecAlbedo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.transition(bufRoughness, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.transition(bufDilatedMDS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.transition(bufHistOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.transition(bufHistHidden, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.transition(bufWarpedPrev, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ctx.transition(bufWarpedHid, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      }
+
+      EmbedCB cb{
+        imgW, imgH, srcW, srcH, tileW, tileH, imgC, embedInCPadded,
+        (mode == FilterMode::Temporal) ? 1u : 0u,
+        inputs.albedo.valid() ? 1u : 0u,
+        inputs.normal.valid() ? 1u : 0u,
+        hasFixedExp ? 0u : 1u,
+        hasFixedExp ? inputs.exposure.value() : 1.0f,
+        puNormScale, inputs.jitterX, inputs.jitterY,
+        invScaleX, invScaleY, upscaleX, upscaleY,
+        frameMotionScaleX, frameMotionScaleY, 0u, 0u
+      };
+      cmd->SetComputeRootSignature(rsEmbed.Get());
+      cmd->SetPipelineState(psoEmbed.Get());
+      cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
+      cmd->SetComputeRootShaderResourceView(1,  bufColor.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(2,  bufAlbedo.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(3,  bufNormal.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(4,  (mode == FilterMode::Temporal) ? bufSpecAlbedo.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(5,  (mode == FilterMode::Temporal) ? bufRoughness.gpuAddress()  : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(6,  (mode == FilterMode::Temporal) ? bufMotion.gpuAddress()     : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(7,  (mode == FilterMode::Temporal) ? bufDilatedMDS.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(8,  (mode == FilterMode::Temporal) ? bufHistOutput.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(9,  (mode == FilterMode::Temporal) ? bufHistHidden.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(10, bufAeResult.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(11, embedWeightA.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(12, embedBiasA.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(13, embedWeightB.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(14, embedBiasB.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(15, bufSkip0.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(16, (mode == FilterMode::Temporal) ? bufWarpedPrev.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(17, (mode == FilterMode::Temporal) ? bufWarpedHid.gpuAddress()  : dummyBuf.gpuAddress());
+
+      uint32_t halfW = tileW >> 1;
+      uint32_t halfH = tileH >> 1;
+      if (ctx.info().usingLinAlg) {
+        cmd->Dispatch(ceilDiv(halfW, 4u), halfH, 1);
+      } else {
+        cmd->Dispatch(ceilDiv(halfW, 8u), ceilDiv(halfH, 8u), 1);
+      }
+      ctx.uavBarrier();
+    }
+
+    // 4. U-Net Encoder (SM 6.10 LinearAlgebra or Fallback)
+    uint32_t h0 = tileH >> 1, w0 = tileW >> 1;
+    uint32_t h1 = h0 >> 1,    w1 = w0 >> 1;
+    uint32_t h2 = h1 >> 1,    w2 = w1 >> 1;
+    uint32_t h3 = h2 >> 1,    w3 = w2 >> 1;
+    uint32_t h4 = h3 >> 1,    w4 = w3 >> 1;
+
+    runEncBlock(enc0, bufSkip0, bufSkip1, h0, w0);
+    runEncBlock(enc1, bufSkip1, bufSkip2, h1, w1);
+    runEncBlock(enc2, bufSkip2, bufSkip3, h2, w2);
+    runEncBlock(enc3, bufSkip3, bufEnc3Out, h3, w3);
+
+    // 5. Bottleneck
+    dispatchConv3x3(bufEnc3Out,  nullptr, enc4a.spat, bufEnc4aOut, h4, w4, 0, 0);
+    dispatchConv3x3(bufEnc4aOut, nullptr, enc4b.spat, bufEnc4bOut, h4, w4, 0, 0);
+    dispatchConv1x1(bufEnc4bOut, nullptr, enc4b.fe,   bufFe[4],    h4, w4, 2u, enc4b.featCPadded);
+
+    // 6. U-Net Decoder
+    runDecBlock(dec3, bufSkip3, bufEnc4bOut, &bufDec3Out, bufFe[3], h3, w3);
+    runDecBlock(dec2, bufSkip2, bufDec3Out,  &bufDec2Out, bufFe[2], h2, w2);
+    runDecBlock(dec1, bufSkip1, bufDec2Out,  &bufDec1Out, bufFe[1], h1, w1);
+    runDecBlock(dec0, bufSkip0, bufDec1Out,  nullptr,     bufFe[0], h0, w0);
+
+    // 7. InputPyramid (L0..L4)
+    {
+      ctx.transition(bufFe[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      if (mode == FilterMode::Temporal) {
+        ctx.transition(bufWarpedPrev, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.transition(bufWarpedHid, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.transition(bufHistHidden, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      }
+      ctx.transition(bufPyr[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+      PyramidCB cb{
+        imgW, imgH, srcW, srcH, tileW, tileH, imgC,
+        (mode == FilterMode::Temporal) ? 1u : 0u,
+        dec0.featCPadded, 0u, 0u, frameAccumScale,
+        inputs.jitterX, inputs.jitterY, invScaleX, invScaleY
+      };
+      cmd->SetComputeRootSignature(rsPyramid.Get());
+      cmd->SetPipelineState(psoPyrL0.Get());
+      cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
+      cmd->SetComputeRootShaderResourceView(1, bufColor.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(2, bufFe[0].gpuAddress());
+      cmd->SetComputeRootShaderResourceView(3, (mode == FilterMode::Temporal) ? bufWarpedPrev.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(4, (mode == FilterMode::Temporal) ? bufWarpedHid.gpuAddress()  : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(5, dummyBuf.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(6, bufPyr[0].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(7, (mode == FilterMode::Temporal) ? bufHistHidden.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->Dispatch(ceilDiv(tileW, 8u), ceilDiv(tileH, 8u), 1);
+      ctx.uavBarrier();
+
+      cmd->SetPipelineState(psoPyrDown.Get());
+      for (int lvl = 1; lvl < 5; ++lvl) {
+        uint32_t lw = tileW >> lvl;
+        uint32_t lh = tileH >> lvl;
+        ctx.transition(bufPyr[lvl - 1], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.transition(bufPyr[lvl], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        cb.dstW = lw; cb.dstH = lh;
+        cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
+        cmd->SetComputeRootShaderResourceView(5, bufPyr[lvl - 1].gpuAddress());
+        cmd->SetComputeRootUnorderedAccessView(6, bufPyr[lvl].gpuAddress());
+        cmd->Dispatch(ceilDiv(lw, 8u), ceilDiv(lh, 8u), 1);
+        ctx.uavBarrier(&bufPyr[lvl]);
+      }
+    }
+
+    // 8. OutputFilter (L4 -> L3 -> L2 -> L1 -> L0)
+    const uint32_t fePads[5] = { dec0.featCPadded, dec1.featCPadded, dec2.featCPadded, dec3.featCPadded, enc4b.featCPadded };
+    cmd->SetComputeRootSignature(rsOutput.Get());
+    cmd->SetPipelineState(psoOutputFilter.Get());
+    for (int lvl = 4; lvl >= 0; --lvl) {
+      uint32_t fw = tileW >> lvl;
+      uint32_t fh = tileH >> lvl;
+      uint32_t cw = (lvl < 4) ? (tileW >> (lvl + 1)) : 0u;
+      uint32_t ch = (lvl < 4) ? (tileH >> (lvl + 1)) : 0u;
+
+      ctx.transition(bufPyr[lvl], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.transition(bufFe[lvl],  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      if (lvl < 4) ctx.transition(bufFilt[lvl + 1], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      if (lvl > 0) {
+        ctx.transition(bufFilt[lvl], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      } else {
+        ctx.transition(bufOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (mode == FilterMode::Temporal)
+          ctx.transition(bufHistOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      }
+
+      OutputFilterCB cb{
+        fw, fh, cw, ch, imgW, imgH, imgC, filterK,
+        fePads[lvl], (lvl < 4) ? 1u : 0u, (lvl == 0) ? 1u : 0u,
+        (lvl == 0 && mode == FilterMode::Temporal) ? 1u : 0u
+      };
+      cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
+      cmd->SetComputeRootShaderResourceView(1, bufPyr[lvl].gpuAddress());
+      cmd->SetComputeRootShaderResourceView(2, (lvl < 4) ? bufFilt[lvl + 1].gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(3, bufFe[lvl].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(4, (lvl > 0) ? bufFilt[lvl].gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(5, (lvl == 0) ? bufOutput.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(6, (lvl == 0 && mode == FilterMode::Temporal) ? bufHistOutput.gpuAddress() : dummyBuf.gpuAddress());
+
+      uint32_t dispW = (lvl == 0) ? imgW : fw;
+      uint32_t dispH = (lvl == 0) ? imgH : fh;
+      cmd->Dispatch(ceilDiv(dispW, 8u), ceilDiv(dispH, 8u), 1);
+      ctx.uavBarrier();
+    }
+
+    double gpuMs = ctx.endCommandsAndWait();
+
+    // Readback output image
+    const uint64_t outBytes = static_cast<uint64_t>(imgW) * imgH * imgC * sizeof(float);
+    ctx.readbackBufferSync(bufOutput, output.data, outBytes);
+
+    if (mode == FilterMode::Temporal) {
+      prevJitterX = inputs.jitterX;
+      prevJitterY = inputs.jitterY;
+      prevAutoExp = !hasFixedExp;
+      frameIndex++;
+    }
+    return gpuMs;
+  }
+};
+
+Denoiser::Denoiser() : impl(std::make_unique<Impl>()) {}
+Denoiser::~Denoiser() = default;
+
+void Denoiser::init(const DeviceConfig& config, FilterMode mode, const std::string& tzaWeightsPath) {
+  impl->init(config, mode, tzaWeightsPath);
+}
+
+const DeviceInfo& Denoiser::getDeviceInfo() const {
+  return impl->ctx.info();
+}
+
+double Denoiser::execute(const FrameInputs& inputs, const ImageView& output) {
+  return impl->execute(inputs, output);
+}
+
+void Denoiser::resetHistory() {
+  impl->resetHistory();
+}
+
+} // namespace oidn3_dx12

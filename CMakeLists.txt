@@ -1,0 +1,108 @@
+cmake_minimum_required(VERSION 3.22)
+project(oidn3_dx12 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+set(AGILITY_DIR "${CMAKE_SOURCE_DIR}/third_party/agility_sdk/build/native")
+set(DXC_EXE     "${CMAKE_SOURCE_DIR}/third_party/dxc/build/native/bin/x64/dxc.exe")
+set(WARP_DLL    "${CMAKE_SOURCE_DIR}/third_party/warp/build/native/bin/x64/d3d10warp.dll")
+set(TINYEXR_DIR "${CMAKE_SOURCE_DIR}/third_party/oidn/external/tinyexr")
+
+# ---------------------------------------------------------------------------
+# Shader compilation (DXC 1.10 -> SM 6.10 LinAlg & SM 6.6)
+# ---------------------------------------------------------------------------
+set(SHADER_OUT_DIR "${CMAKE_BINARY_DIR}/shaders")
+file(MAKE_DIRECTORY "${SHADER_OUT_DIR}")
+
+function(add_hlsl_shader OUT_NAME SRC_FILE ENTRY PROFILE EXTRA_FLAGS)
+  set(OUT_PATH "${SHADER_OUT_DIR}/${OUT_NAME}")
+  set(SRC_PATH "${CMAKE_SOURCE_DIR}/${SRC_FILE}")
+  separate_arguments(EXTRA_LIST UNIX_COMMAND "${EXTRA_FLAGS}")
+  add_custom_command(
+    OUTPUT "${OUT_PATH}"
+    COMMAND "${DXC_EXE}" -T ${PROFILE} -E ${ENTRY} -I "${CMAKE_SOURCE_DIR}/shaders" -O3 ${EXTRA_LIST} -Fo "${OUT_PATH}" "${SRC_PATH}"
+    DEPENDS "${SRC_PATH}" "${CMAKE_SOURCE_DIR}/shaders/common.hlsli"
+    COMMENT "Compiling ${OUT_NAME} (${PROFILE})"
+    VERBATIM
+  )
+  list(APPEND ALL_SHADER_OUTPUTS "${OUT_PATH}")
+  set(ALL_SHADER_OUTPUTS "${ALL_SHADER_OUTPUTS}" PARENT_SCOPE)
+endfunction()
+
+set(ALL_SHADER_OUTPUTS "")
+add_hlsl_shader(autoexposure_downsample.dxil   shaders/autoexposure.hlsl     cs_downsample   cs_6_6  "")
+add_hlsl_shader(autoexposure_reduce.dxil       shaders/autoexposure.hlsl     cs_reduce       cs_6_6  "")
+add_hlsl_shader(autoexposure_reduce_final.dxil shaders/autoexposure.hlsl     cs_reduce_final cs_6_6  "")
+add_hlsl_shader(disocclusion.dxil              shaders/disocclusion.hlsl     main            cs_6_6  "")
+add_hlsl_shader(embed_linalg_wave.dxil         shaders/embed_linalg.hlsl     main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE")
+add_hlsl_shader(embed_linalg_tg.dxil           shaders/embed_linalg.hlsl     main            cs_6_10 "-HV 202x -enable-16bit-types")
+add_hlsl_shader(embed_linalg_fp8_wave.dxil     shaders/embed_linalg.hlsl     main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DUSE_FP8")
+add_hlsl_shader(embed_linalg_fp8_tg.dxil       shaders/embed_linalg.hlsl     main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_FP8")
+add_hlsl_shader(embed_fallback.dxil            shaders/embed_fallback.hlsl   main            cs_6_6  "")
+add_hlsl_shader(conv3x3_linalg_wave.dxil       shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE")
+add_hlsl_shader(conv3x3_linalg_tg.dxil         shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types")
+add_hlsl_shader(conv3x3_linalg_fp8_wave.dxil   shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DUSE_FP8")
+add_hlsl_shader(conv3x3_linalg_fp8_tg.dxil     shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_FP8")
+add_hlsl_shader(conv3x3_fallback.dxil          shaders/conv3x3_fallback.hlsl main            cs_6_6  "")
+add_hlsl_shader(conv1x1_linalg_wave.dxil       shaders/conv1x1_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE")
+add_hlsl_shader(conv1x1_linalg_tg.dxil         shaders/conv1x1_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types")
+add_hlsl_shader(conv1x1_linalg_fp8_wave.dxil   shaders/conv1x1_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DUSE_FP8")
+add_hlsl_shader(conv1x1_linalg_fp8_tg.dxil     shaders/conv1x1_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_FP8")
+add_hlsl_shader(maxpool2x2.dxil                shaders/conv1x1_fallback.hlsl cs_maxpool2x2   cs_6_6  "")
+add_hlsl_shader(conv1x1_fallback.dxil          shaders/conv1x1_fallback.hlsl main            cs_6_6  "")
+add_hlsl_shader(pyramid_level0.dxil            shaders/input_pyramid.hlsl    cs_level0       cs_6_6  "")
+add_hlsl_shader(pyramid_downsample.dxil        shaders/input_pyramid.hlsl    cs_downsample   cs_6_6  "")
+add_hlsl_shader(output_filter.dxil             shaders/output_filter.hlsl    main            cs_6_6  "")
+
+add_custom_target(oidn3_dx12_shaders ALL DEPENDS ${ALL_SHADER_OUTPUTS})
+
+# ---------------------------------------------------------------------------
+# tinyexr + miniz (reused from OIDN 3 external/)
+# ---------------------------------------------------------------------------
+add_library(tinyexr_lib STATIC
+  "${TINYEXR_DIR}/deps/miniz/miniz.c"
+  "${TINYEXR_DIR}/tinyexr.cc"
+)
+target_include_directories(tinyexr_lib PUBLIC
+  "${TINYEXR_DIR}"
+  "${TINYEXR_DIR}/deps/miniz"
+)
+target_compile_definitions(tinyexr_lib PRIVATE TINYEXR_USE_MINIZ=1 _CRT_SECURE_NO_WARNINGS)
+if(MSVC)
+  target_compile_options(tinyexr_lib PRIVATE /W0)
+endif()
+
+# ---------------------------------------------------------------------------
+# Standalone OIDN 3 DX12 Library
+# ---------------------------------------------------------------------------
+add_library(oidn3_dx12 STATIC
+  src/tza_loader.cpp
+  src/dx12_context.cpp
+  src/kpunet_dx12.cpp
+  src/cpu_reference.cpp
+  src/image_io.cpp
+)
+add_dependencies(oidn3_dx12 oidn3_dx12_shaders)
+target_include_directories(oidn3_dx12
+  PUBLIC  "${CMAKE_SOURCE_DIR}/include"
+  PRIVATE "${AGILITY_DIR}/include" "${CMAKE_SOURCE_DIR}/src"
+)
+target_compile_definitions(oidn3_dx12 PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(oidn3_dx12 PUBLIC tinyexr_lib d3d12 dxgi)
+
+# ---------------------------------------------------------------------------
+# CLI & Verification Tool
+# ---------------------------------------------------------------------------
+add_executable(oidn3_dx12_cli apps/oidn3_dx12_cli.cpp)
+target_link_libraries(oidn3_dx12_cli PRIVATE oidn3_dx12)
+
+# Copy Agility SDK 1.621.0, WARP 1.0.23, and compiled DXIL shaders next to executable
+add_custom_command(TARGET oidn3_dx12_cli POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:oidn3_dx12_cli>/D3D12"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AGILITY_DIR}/bin/x64/D3D12Core.dll" "$<TARGET_FILE_DIR:oidn3_dx12_cli>/D3D12/"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AGILITY_DIR}/bin/x64/d3d12SDKLayers.dll" "$<TARGET_FILE_DIR:oidn3_dx12_cli>/D3D12/"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:oidn3_dx12_cli>/WARP"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WARP_DLL}" "$<TARGET_FILE_DIR:oidn3_dx12_cli>/WARP/"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${SHADER_OUT_DIR}" "$<TARGET_FILE_DIR:oidn3_dx12_cli>/shaders"
+)

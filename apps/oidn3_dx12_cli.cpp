@@ -1,0 +1,317 @@
+#include "oidn3_dx12.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+
+// Export DirectX 12 Agility SDK 1.621.0 (Shader Model 6.10 LinearAlgebra)
+extern "C" {
+  __declspec(dllexport) extern const unsigned int D3D12SDKVersion = 621;
+  __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
+}
+
+using namespace oidn3_dx12;
+
+namespace {
+
+void printUsage() {
+  std::cout <<
+    "OIDN 3 DirectX 12 LinearAlgebra (SM 6.10) Denoiser CLI\n"
+    "Usage:\n"
+    "  oidn3_dx12_cli [options]\n\n"
+    "Options:\n"
+    "  --mode spatial|temporal     Filter mode (default: spatial)\n"
+    "  --weights <path.tza>        OIDN 3 TZA weights file\n"
+    "  --color <path.exr|pfm>      Input noisy linear HDR color image (required)\n"
+    "  --albedo <path.exr|pfm>     Albedo (spatial) or Diffuse Albedo (temporal)\n"
+    "  --spec-albedo <path>        Specular Albedo (temporal)\n"
+    "  --normal <path.exr|pfm>     World/View-space normal in [-1, 1]\n"
+    "  --roughness <path>          Roughness (temporal)\n"
+    "  --depth <path>              Linear depth (temporal)\n"
+    "  --motion <path>             2.5D backward motion vector (temporal)\n"
+    "  --output <path.exr|pfm>     Output denoised image (default: denoised.exr)\n"
+    "  --out-width <N>             Output width (temporal upscaling up to 3x)\n"
+    "  --out-height <N>            Output height (temporal upscaling up to 3x)\n"
+    "  --exposure <val>            Fixed exposure (omit for OIDN 3 autoexposure)\n"
+    "  --backend auto|linalg|fallback  Compute backend (default: auto)\n"
+    "  --precision int8|fp8        U-Net matrix precision (default: int8; fp8 uses E4M3FN)\n"
+    "  --iters <N>                 Timed benchmark iterations after 1 warmup (default: 1)\n"
+    "  --warp                      Use WARP 1.0.23 software adapter (supports SM 6.10 LinAlg)\n"
+    "  --shader-dir <dir>          Directory containing compiled .dxil shaders (default: shaders)\n"
+    "  --debug                     Enable D3D12 debug layer\n"
+    "  --compare <ref.exr|pfm>     Compare output against reference EXR/PFM image\n"
+    "  --verify-cpu                Run exact CPU reference and compare against DX12 output\n"
+    "  --gen-test-scene <dir> [W] [H]  Generate synthetic noisy HDR EXR test scene\n"
+    "  --help                      Show this help\n";
+}
+
+void generateTestScene(const std::string& dir, int W, int H) {
+  std::filesystem::create_directories(dir);
+  HostImage clean{ W, H, 3, true, std::vector<float>(static_cast<size_t>(W) * H * 3) };
+  HostImage noisy{ W, H, 3, true, std::vector<float>(static_cast<size_t>(W) * H * 3) };
+  HostImage albedo{ W, H, 3, true, std::vector<float>(static_cast<size_t>(W) * H * 3) };
+  HostImage normal{ W, H, 3, true, std::vector<float>(static_cast<size_t>(W) * H * 3) };
+
+  std::mt19937 rng(42);
+  std::normal_distribution<float> gauss(0.0f, 1.0f);
+
+  // Cornell-like synthetic sphere + checkered floor + directional + sky lighting
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(W) * 2.0f - 1.0f;
+      float v = 1.0f - (static_cast<float>(y) + 0.5f) / static_cast<float>(H) * 2.0f;
+
+      float alb[3]{ 0.6f, 0.6f, 0.6f };
+      float nrm[3]{ 0.0f, 0.0f, 1.0f };
+      float rad[3]{ 0.0f, 0.0f, 0.0f };
+
+      float r2 = u * u + v * v;
+      if (r2 < 0.36f) {
+        // Center sphere
+        float nx = u / 0.6f;
+        float ny = v / 0.6f;
+        float nz = std::sqrt(std::max(0.0f, 1.0f - nx * nx - ny * ny));
+        nrm[0] = nx; nrm[1] = ny; nrm[2] = nz;
+        alb[0] = 0.85f; alb[1] = 0.25f; alb[2] = 0.18f;
+      } else if (v < -0.2f) {
+        // Checkered ground plane
+        nrm[0] = 0.0f; nrm[1] = 1.0f; nrm[2] = 0.0f;
+        int cx = static_cast<int>(std::floor((u + 2.0f) * 6.0f));
+        int cz = static_cast<int>(std::floor((1.0f / (-v)) * 2.0f));
+        bool chk = ((cx + cz) & 1) != 0;
+        alb[0] = chk ? 0.8f : 0.15f;
+        alb[1] = chk ? 0.78f : 0.2f;
+        alb[2] = chk ? 0.72f : 0.28f;
+      } else {
+        // Curved background wall
+        nrm[0] = -0.2f * u; nrm[1] = 0.0f; nrm[2] = std::sqrt(std::max(0.0f, 1.0f - 0.04f * u * u));
+        alb[0] = 0.35f + 0.25f * (u * 0.5f + 0.5f);
+        alb[1] = 0.50f;
+        alb[2] = 0.70f - 0.20f * (u * 0.5f + 0.5f);
+      }
+
+      // Key light + soft ambient HDR illumination
+      float ldir[3] = { 0.57735f, 0.57735f, 0.57735f };
+      float ndl = std::max(0.0f, nrm[0] * ldir[0] + nrm[1] * ldir[1] + nrm[2] * ldir[2]);
+      float light[3] = { 2.8f * ndl + 0.25f, 2.5f * ndl + 0.30f, 2.1f * ndl + 0.40f };
+
+      size_t idx = (static_cast<size_t>(y) * W + x) * 3;
+      for (int c = 0; c < 3; ++c) {
+        rad[c] = alb[c] * light[c];
+        clean.data[idx + c] = rad[c];
+        albedo.data[idx + c] = alb[c];
+        normal.data[idx + c] = nrm[c];
+        // Monte Carlo-like heteroscedastic noise + occasional fireflies
+        float sigma = 0.30f * std::sqrt(rad[c] + 0.02f);
+        float n = rad[c] + sigma * gauss(rng);
+        noisy.data[idx + c] = std::max(0.0f, n);
+      }
+    }
+  }
+
+  saveImage(dir + "/reference.exr", clean, true);
+  saveImage(dir + "/color.exr", noisy, true);
+  saveImage(dir + "/albedo.exr", albedo, true);
+  saveImage(dir + "/normal.exr", normal, true);
+
+  // Also emit auxiliary AOVs for temporal + upscaling mode testing
+  HostImage specAlb{ W, H, 3, true, std::vector<float>(static_cast<size_t>(W) * H * 3, 0.04f) };
+  HostImage rough{ W, H, 1, true, std::vector<float>(static_cast<size_t>(W) * H, 0.5f) };
+  HostImage depth{ W, H, 1, false, std::vector<float>(static_cast<size_t>(W) * H, 5.0f) };
+  HostImage motion{ W, H, 3, true, std::vector<float>(static_cast<size_t>(W) * H * 3, 0.0f) };
+  saveImage(dir + "/spec_albedo.exr", specAlb, true);
+  saveImage(dir + "/roughness.exr", rough, true);
+  saveImage(dir + "/depth.exr", depth, false);
+  saveImage(dir + "/motion.exr", motion, true);
+
+  std::cout << "Generated synthetic HDR EXR test scene (" << W << "x" << H << ") in " << dir << "\n";
+}
+
+void printMetrics(const char* label, const ImageMetrics& m) {
+  std::printf("[%s] MeanAbsErr=%.6g  MaxAbsErr=%.6g  RMSE=%.6g  PSNR=%.2f dB\n",
+              label, m.meanAbsError, m.maxAbsError, m.rmse, m.psnrDb);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  try {
+    FilterMode mode = FilterMode::Spatial;
+    DeviceConfig cfg;
+    std::string weightsPath;
+    std::string colorPath, albedoPath, specAlbedoPath, normalPath, roughnessPath, depthPath, motionPath;
+    std::string outputPath = "denoised.exr";
+    std::string comparePath;
+    int outW = 0, outH = 0;
+    int benchIters = 1;
+    std::optional<float> fixedExposure;
+    bool verifyCpu = false;
+
+    for (int i = 1; i < argc; ++i) {
+      std::string arg = argv[i];
+      auto next = [&]() -> std::string {
+        if (i + 1 >= argc) throw std::runtime_error("Missing value for " + arg);
+        return argv[++i];
+      };
+      if (arg == "--help" || arg == "-h") { printUsage(); return 0; }
+      else if (arg == "--gen-test-scene") {
+        std::string dir = next();
+        int w = (i + 1 < argc && argv[i + 1][0] != '-') ? std::stoi(argv[++i]) : 128;
+        int h = (i + 1 < argc && argv[i + 1][0] != '-') ? std::stoi(argv[++i]) : 128;
+        generateTestScene(dir, w, h);
+        return 0;
+      }
+      else if (arg == "--mode") {
+        std::string v = next();
+        if (v == "spatial") mode = FilterMode::Spatial;
+        else if (v == "temporal") mode = FilterMode::Temporal;
+        else throw std::runtime_error("Invalid --mode: " + v);
+      }
+      else if (arg == "--weights") weightsPath = next();
+      else if (arg == "--color") colorPath = next();
+      else if (arg == "--albedo") albedoPath = next();
+      else if (arg == "--spec-albedo") specAlbedoPath = next();
+      else if (arg == "--normal") normalPath = next();
+      else if (arg == "--roughness") roughnessPath = next();
+      else if (arg == "--depth") depthPath = next();
+      else if (arg == "--motion") motionPath = next();
+      else if (arg == "--output") outputPath = next();
+      else if (arg == "--out-width") outW = std::stoi(next());
+      else if (arg == "--out-height") outH = std::stoi(next());
+      else if (arg == "--exposure") fixedExposure = std::stof(next());
+      else if (arg == "--backend") {
+        std::string v = next();
+        if (v == "auto") cfg.backend = BackendMode::Auto;
+        else if (v == "linalg") cfg.backend = BackendMode::LinAlg;
+        else if (v == "fallback") cfg.backend = BackendMode::Fallback;
+        else throw std::runtime_error("Invalid --backend: " + v);
+      }
+      else if (arg == "--precision") {
+        std::string v = next();
+        if (v == "int8") cfg.precision = PrecisionMode::Int8;
+        else if (v == "fp8") cfg.precision = PrecisionMode::Fp8;
+        else throw std::runtime_error("Invalid --precision: " + v);
+      }
+      else if (arg == "--iters") benchIters = std::max(1, std::stoi(next()));
+      else if (arg == "--warp") cfg.useWarp = true;
+      else if (arg == "--shader-dir") cfg.shaderDir = next();
+      else if (arg == "--debug") cfg.enableDebugLayer = true;
+      else if (arg == "--compare") comparePath = next();
+      else if (arg == "--verify-cpu") verifyCpu = true;
+      else throw std::runtime_error("Unknown argument: " + arg);
+    }
+
+    if (colorPath.empty()) {
+      printUsage();
+      return 1;
+    }
+
+    if (weightsPath.empty()) {
+      weightsPath = (mode == FilterMode::Spatial)
+                        ? "third_party/oidn/weights/rtvsd_col_alb_nrm_i8.tza"
+                        : "third_party/oidn/weights/rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza";
+    }
+
+    // Resolve shader directory relative to executable if not found in CWD
+    if (!std::filesystem::exists(cfg.shaderDir + "/conv3x3_linalg_wave.dxil")) {
+      std::filesystem::path exeDir = std::filesystem::path(argv[0]).parent_path();
+      if (std::filesystem::exists(exeDir / cfg.shaderDir / "conv3x3_linalg_wave.dxil")) {
+        cfg.shaderDir = (exeDir / cfg.shaderDir).string();
+      }
+    }
+
+    HostImage colorImg = loadImage(colorPath);
+    HostImage albedoImg, specImg, normalImg, roughImg, depthImg, motionImg;
+    if (!albedoPath.empty()) albedoImg = loadImage(albedoPath);
+    if (!specAlbedoPath.empty()) specImg = loadImage(specAlbedoPath);
+    if (!normalPath.empty()) normalImg = loadImage(normalPath);
+    if (!roughnessPath.empty()) roughImg = loadImage(roughnessPath);
+    if (!depthPath.empty()) depthImg = loadImage(depthPath);
+    if (!motionPath.empty()) motionImg = loadImage(motionPath);
+
+    FrameInputs inputs{};
+    inputs.color = colorImg.constView();
+    if (!albedoImg.data.empty()) inputs.albedo = albedoImg.constView();
+    if (!specImg.data.empty()) inputs.specularAlbedo = specImg.constView();
+    if (!normalImg.data.empty()) inputs.normal = normalImg.constView();
+    if (!roughImg.data.empty()) inputs.roughness = roughImg.constView();
+    if (!depthImg.data.empty()) inputs.depth = depthImg.constView();
+    if (!motionImg.data.empty()) inputs.motionBack = motionImg.constView();
+    inputs.exposure = fixedExposure;
+
+    if (outW <= 0) outW = colorImg.width;
+    if (outH <= 0) outH = colorImg.height;
+    HostImage outImg{ outW, outH, colorImg.channels, true,
+                      std::vector<float>(static_cast<size_t>(outW) * outH * colorImg.channels, 0.0f) };
+
+    Denoiser denoiser;
+    denoiser.init(cfg, mode, weightsPath);
+    const auto& info = denoiser.getDeviceInfo();
+    std::printf("Adapter : %s (Vendor=0x%04X Device=0x%04X WARP=%d)\n",
+                info.adapterName.c_str(), info.vendorId, info.deviceId, info.isWarp ? 1 : 0);
+    const char* backendName = !info.usingLinAlg
+                                  ? "SM6.6_Fallback(INT8)"
+                                  : (info.usingFp8
+                                         ? (info.usingWaveScope ? "SM6.10_dx::linalg::Matrix(Wave32,FP8_E4M3FN)"
+                                                                : "SM6.10_dx::linalg::Matrix(ThreadGroup,FP8_E4M3FN)")
+                                         : (info.usingWaveScope ? "SM6.10_dx::linalg::Matrix(Wave32,INT8)"
+                                                                : "SM6.10_dx::linalg::Matrix(ThreadGroup,INT8)"));
+    std::printf("SM / LA : SM 6.%u | LinearAlgebraTier=0x%X | ActiveBackend=%s\n",
+                info.highestShaderModel & 0xFu, info.linearAlgebraTier, backendName);
+    std::printf("Input   : %dx%dx%d -> Output: %dx%dx%d | Weights: %s\n",
+                colorImg.width, colorImg.height, colorImg.channels,
+                outImg.width, outImg.height, outImg.channels, weightsPath.c_str());
+
+    double ms = denoiser.execute(inputs, outImg.view());
+    if (benchIters > 1) {
+      // First run was warmup; collect benchIters timed runs and report median & avg
+      std::vector<double> times;
+      times.reserve(static_cast<size_t>(benchIters));
+      double sum = 0.0;
+      for (int it = 0; it < benchIters; ++it) {
+        if (mode == FilterMode::Temporal) denoiser.resetHistory();
+        double t = denoiser.execute(inputs, outImg.view());
+        times.push_back(t);
+        sum += t;
+      }
+      std::sort(times.begin(), times.end());
+      double med = times[times.size() / 2];
+      std::printf("DX12 Execute (%d iters): median=%.2f ms  avg=%.2f ms  min=%.2f ms\n",
+                  benchIters, med, sum / benchIters, times.front());
+    } else {
+      std::printf("DX12 Execute: %.2f ms\n", ms);
+    }
+
+    saveImage(outputPath, outImg, true);
+    std::printf("Saved output: %s\n", outputPath.c_str());
+
+    if (!comparePath.empty()) {
+      HostImage refImg = loadImage(comparePath);
+      if (colorImg.width == refImg.width && colorImg.height == refImg.height &&
+          colorImg.channels == refImg.channels) {
+        printMetrics("Noisy vs Ref", compareImages(colorImg, refImg));
+      }
+      printMetrics("DX12  vs Ref", compareImages(outImg, refImg));
+    }
+
+    if (verifyCpu) {
+      CpuReferenceDenoiser cpuRef;
+      cpuRef.init(mode, weightsPath);
+      HostImage cpuOut{ outW, outH, colorImg.channels, true,
+                        std::vector<float>(static_cast<size_t>(outW) * outH * colorImg.channels, 0.0f) };
+      double cpuMs = cpuRef.execute(inputs, cpuOut.view());
+      std::printf("CPU Ref Execute: %.2f ms\n", cpuMs);
+      printMetrics("DX12 vs CPU Ref", compareImages(outImg, cpuOut));
+    }
+
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << "ERROR: " << e.what() << "\n";
+    return 1;
+  }
+}

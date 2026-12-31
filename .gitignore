@@ -1,0 +1,32 @@
+# Build artifacts
+build/
+out/
+*.obj
+*.o
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.dxil
+
+# IDE / OS / scratch files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+.2F88A1A6-*
+
+# Downloaded third-party binaries & SDKs (fetched via scripts/setup_deps.ps1)
+third_party/
+
+# Generated test scenes & output images
+test_scene/
+test_scene_*/
+*.exr
+*.pfm
+*.tza
