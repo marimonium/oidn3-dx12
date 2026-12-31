@@ -4,6 +4,12 @@
 //   16x16 of L0, 8x8 of L1, 4x4 of L2, 2x2 of L3, 1x1 of L4 via 4 KB LDS reduction,
 //   eliminating 4 dispatches, 4 UAV barriers, and ~44.5 MB of intermediate VRAM reads at 1080p!
 //   Bit-exact with OIDN 3 FP16 round-to-half at every pyramid level.
+// Compile-time specialization:
+//   PYRAMID_TEMPORAL = 0 (Spatial: 4+1 KB LDS, no temporal regs/branches)
+//                      1 (Temporal: LDS-cached 3x3 InColor resample halo + packed FP16 history/warp)
+#if !defined(PYRAMID_TEMPORAL)
+  #define PYRAMID_TEMPORAL 0
+#endif
 #include "common.hlsli"
 
 cbuffer PyramidCB : register(b0) {
@@ -27,18 +33,21 @@ cbuffer PyramidCB : register(b0) {
 
 StructuredBuffer<float>  InColor       : register(t0);
 ByteAddressBuffer        InDec0Feat    : register(t1); // [tileH][tileW][featCPadded] E3M4 bytes
-StructuredBuffer<float4> InWarpedPrev  : register(t2); // [imgH][imgW]
-StructuredBuffer<float4> InWarpedHid   : register(t3); // [imgH][imgW]
+StructuredBuffer<uint2>  InWarpedPrev  : register(t2); // [imgH][imgW] packed FP16x4 (8B/px)
+StructuredBuffer<uint2>  InWarpedHid   : register(t3); // [imgH][imgW] packed FP16x4 (8B/px)
 
 RWStructuredBuffer<uint2>  OutPyr0       : register(u0); // [tileH][tileW] packed FP16x4 (8B/px)
 RWStructuredBuffer<uint2>  OutPyr1       : register(u1); // [tileH/2][tileW/2] packed FP16x4
 RWStructuredBuffer<uint2>  OutPyr2       : register(u2); // [tileH/4][tileW/4] packed FP16x4
 RWStructuredBuffer<uint2>  OutPyr3       : register(u3); // [tileH/8][tileW/8] packed FP16x4
 RWStructuredBuffer<uint2>  OutPyr4       : register(u4); // [tileH/16][tileW/16] packed FP16x4
-RWStructuredBuffer<float4> OutHistHidden : register(u5); // [imgH][imgW] (temporal)
+RWStructuredBuffer<uint2>  OutHistHidden : register(u5); // [imgH][imgW] packed FP16x4 (temporal)
 
 groupshared float4 gsPyrA[16 * 16]; // 4 KB LDS (L0 -> L2)
 groupshared float4 gsPyrB[8 * 8];   // 1 KB LDS (L1 -> L3) ping-pong avoids cross-wave data race!
+#if PYRAMID_TEMPORAL == 1
+groupshared float4 gsSrc[18 * 18];  // 5.1 KB LDS: cooperative InColor halo for 3x3 resample (9x fewer global loads!)
+#endif
 
 float4 loadSanitizedColor(int h, int w) {
     int ch = clamp(h, 0, int(srcH) - 1);
@@ -64,11 +73,31 @@ float unpackE3M4From5Words(uint w3, uint4 w4_7, uint ch) {
 }
 
 [numthreads(16, 16, 1)]
-void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
+void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
     uint w = dtid.x;
     uint h = dtid.y;
     uint lx = gtid.x;
     uint ly = gtid.y;
+
+#if PYRAMID_TEMPORAL == 1
+    // Cooperatively load the exact InColor source halo needed by this 16x16 output tile into gsSrc (<= 18x18)!
+    int wSrcMin = int(floor((float(min(gid.x * 16u,       imgW - 1u)) + 0.5f) * invScaleX + jitterX)) - 1;
+    int wSrcMax = int(floor((float(min(gid.x * 16u + 15u, imgW - 1u)) + 0.5f) * invScaleX + jitterX)) + 1;
+    int hSrcMin = int(floor((float(min(gid.y * 16u,       imgH - 1u)) + 0.5f) * invScaleY + jitterY)) - 1;
+    int hSrcMax = int(floor((float(min(gid.y * 16u + 15u, imgH - 1u)) + 0.5f) * invScaleY + jitterY)) + 1;
+    uint spanW  = uint(max(wSrcMax - wSrcMin + 1, 1));
+    uint spanH  = uint(max(hSrcMax - hSrcMin + 1, 1));
+    bool useSrcLds = (spanW <= 18u && spanH <= 18u);
+    if (useSrcLds) {
+        uint totalSrc = spanW * spanH;
+        for (uint i = gidx; i < totalSrc; i += 256u) {
+            uint sy = i / spanW;
+            uint sx = i - sy * spanW;
+            gsSrc[sy * 18u + sx] = loadSanitizedColor(hSrcMin + int(sy), wSrcMin + int(sx));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
 
     float4 l0Val = float4(0, 0, 0, 0);
     if (w < tileW && h < tileH) {
@@ -76,9 +105,10 @@ void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 d
         uint wClamp = min(w, imgW - 1u);
 
         float4 outVal;
-        if (temporal == 0u) {
-            outVal = loadSanitizedColor(int(hClamp), int(wClamp));
-        } else {
+#if PYRAMID_TEMPORAL == 0
+        outVal = loadSanitizedColor(int(hClamp), int(wClamp));
+#else
+        {
             // Load channels 12..31 in just 2 loads (1 scalar + 1 Load4) instead of 17 separate loads!
             uint featBase = (hClamp * tileW + wClamp) * featCPadded;
             uint  w3   = InDec0Feat.Load(featBase + 12u);
@@ -95,8 +125,8 @@ void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 d
                     oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 16u)),
                     oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 17u)));
                 float hBlend = oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 18u)) * histGate * accumScale;
-                float4 hPrev = InWarpedHid[h * imgW + w];
-                OutHistHidden[h * imgW + w] = roundToHalf4(hNew + hBlend * (hPrev - hNew));
+                float4 hPrev = unpackHalf4(InWarpedHid[h * imgW + w]);
+                OutHistHidden[h * imgW + w] = packHalf4(hNew + hBlend * (hPrev - hNew));
             }
 
             float logits[9];
@@ -118,19 +148,33 @@ void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 d
             int wSrc0 = int(floor((float(wClamp) + 0.5f) * invScaleX + jitterX));
 
             float4 resampled = float4(0, 0, 0, 0);
-            [unroll]
-            for (int kh = 0; kh < 3; ++kh) {
+            if (useSrcLds) {
+                uint ly0 = uint(hSrc0 - 1 - hSrcMin);
+                uint lx0 = uint(wSrc0 - 1 - wSrcMin);
                 [unroll]
-                for (int kw = 0; kw < 3; ++kw) {
-                    float4 tap = loadSanitizedColor(hSrc0 + kh - 1, wSrc0 + kw - 1);
-                    resampled += tap * (logits[uint(kh * 3 + kw)] * invSum);
+                for (uint kh = 0u; kh < 3u; ++kh) {
+                    uint rowOff = (ly0 + kh) * 18u + lx0;
+                    [unroll]
+                    for (uint kw = 0u; kw < 3u; ++kw) {
+                        resampled += gsSrc[rowOff + kw] * (logits[kh * 3u + kw] * invSum);
+                    }
+                }
+            } else {
+                [unroll]
+                for (int kh = 0; kh < 3; ++kh) {
+                    [unroll]
+                    for (int kw = 0; kw < 3; ++kw) {
+                        float4 tap = loadSanitizedColor(hSrc0 + kh - 1, wSrc0 + kw - 1);
+                        resampled += tap * (logits[uint(kh * 3 + kw)] * invSum);
+                    }
                 }
             }
 
             float histWeight = oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 29u)) * histGate * accumScale;
-            float4 prevOut = InWarpedPrev[hClamp * imgW + wClamp];
+            float4 prevOut = unpackHalf4(InWarpedPrev[hClamp * imgW + wClamp]);
             outVal = resampled + histWeight * (prevOut - resampled);
         }
+#endif
 
         uint2 p0 = packHalf4(outVal);
         l0Val = unpackHalf4(p0);

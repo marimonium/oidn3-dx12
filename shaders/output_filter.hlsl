@@ -31,7 +31,7 @@ ByteAddressBuffer          InFeatures : register(t2); // [fineH][fineW][featCPad
 
 RWStructuredBuffer<uint2>  OutTensor  : register(u0); // [fineH][fineW] packed FP16x4 (not finest)
 RWStructuredBuffer<float>  OutImage   : register(u1); // [imgH][imgW][imgC] (finest)
-RWStructuredBuffer<float4> OutHistory : register(u2); // [imgH][imgW] (finest + storeHistory)
+RWStructuredBuffer<uint2>  OutHistory : register(u2); // [imgH][imgW] packed FP16x4 (finest + storeHistory)
 
 #define FILTER_HALO (OUTPUT_K / 2)
 #define FILTER_N    (OUTPUT_K * OUTPUT_K)
@@ -44,12 +44,17 @@ groupshared float4 gsCoarse[10 * 10];      // 1.6 KB (covers coarse [(gid*8-1)..
 float unpackByte(uint4 w0, uint4 w1, uint ch) {
     uint wordIdx = ch >> 2;
     uint word;
+#if OUTPUT_K == 3
+    // K=3 only uses channels 0..13 (always inside w0!) -> zero w1 reads or live VGPRs!
+    word = (wordIdx == 0u) ? w0.x : ((wordIdx == 1u) ? w0.y : ((wordIdx == 2u) ? w0.z : w0.w));
+#else
     if (wordIdx < 4u) {
         word = (wordIdx == 0u) ? w0.x : ((wordIdx == 1u) ? w0.y : ((wordIdx == 2u) ? w0.z : w0.w));
     } else {
         uint hi = wordIdx - 4u;
         word = (hi == 0u) ? w1.x : ((hi == 1u) ? w1.y : ((hi == 2u) ? w1.z : w1.w));
     }
+#endif
     return e3m4ByteToFloat((word >> ((ch & 3u) * 8u)) & 0xFFu);
 }
 
@@ -84,10 +89,21 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     uint limitH = (isFinest != 0u) ? imgH : fineH;
     if (w >= limitW || h >= limitH) return;
 
-    // Load all E3M4 feature bytes via 1-2 coalesced Load4/Load3 calls (featCPadded is 12, 16, 28, or 32)
+    // Load E3M4 feature bytes via 1 (K=3: only ch 0..13 needed!) or 2 (K=5: ch 0..29) coalesced Load4 calls
     uint featBase = (h * fineW + w) * featCPadded;
     uint4 fw0 = uint4(0u, 0u, 0u, 0u);
     uint4 fw1 = uint4(0u, 0u, 0u, 0u);
+#if OUTPUT_K == 3
+    if (featCPadded >= 16u) {
+        fw0 = InFeatures.Load4(featBase);
+    } else if (featCPadded == 12u) {
+        fw0.xyz = InFeatures.Load3(featBase);
+    } else if (featCPadded == 8u) {
+        fw0.xy = InFeatures.Load2(featBase);
+    } else {
+        fw0.x = InFeatures.Load(featBase);
+    }
+#else
     if (featCPadded >= 16u) {
         fw0 = InFeatures.Load4(featBase);
         if (featCPadded >= 32u) {
@@ -106,6 +122,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     } else {
         fw0.x = InFeatures.Load(featBase);
     }
+#endif
 
     // 3. Unrolled KxK softmax kernel filter on fine pyramid level (in-place logits -> 0 scratch spill!)
     float logits[FILTER_N];
@@ -163,8 +180,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     // 5. Store
     if (isFinest != 0u) {
         if (storeHistory != 0u) {
-            OutHistory[h * imgW + w] = float4(
-                roundToHalf(outVal.x), roundToHalf(outVal.y), roundToHalf(outVal.z), roundToHalf(outVal.w));
+            OutHistory[h * imgW + w] = packHalf4(outVal);
         }
         uint base = (h * imgW + w) * imgC;
         OutImage[base + 0u] = roundToHalf(max(outVal.x, 0.0f));

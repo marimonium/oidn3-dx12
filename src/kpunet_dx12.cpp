@@ -376,7 +376,8 @@ struct Denoiser::Impl {
           rsConv1x1.Get(), dir + (useLinAlg ? ("conv1x1" + laSuffix) : "conv1x1_fallback.dxil"));
     }
     psoMaxPool      = ctx.createComputePsoFromFile(rsConv1x1.Get(), dir + "maxpool2x2.dxil");
-    psoPyrBuildAll  = ctx.createComputePsoFromFile(rsPyramid.Get(), dir + "pyramid_build_all.dxil");
+    psoPyrBuildAll  = ctx.createComputePsoFromFile(
+        rsPyramid.Get(), dir + ((mode == FilterMode::Temporal) ? "pyramid_build_temporal.dxil" : "pyramid_build_spatial.dxil"));
     psoOutputFilter = ctx.createComputePsoFromFile(
         rsOutput.Get(), dir + ((filterK == 3u) ? "output_filter_k3.dxil" : "output_filter_k5.dxil"));
 
@@ -532,10 +533,11 @@ struct Denoiser::Impl {
       bufDilatedMDS = ctx.createDefaultBuffer(srcPix * 4 * sizeof(float), true);
       bufPrevDepthA = ctx.createDefaultBuffer(srcPix * sizeof(float), true);
       bufPrevDepthB = ctx.createDefaultBuffer(srcPix * sizeof(float), true);
-      bufHistOutput = ctx.createDefaultBuffer(dstPix * 4 * sizeof(float), true);
-      bufHistHidden = ctx.createDefaultBuffer(dstPix * 4 * sizeof(float), true);
-      bufWarpedPrev = ctx.createDefaultBuffer(dstPix * 4 * sizeof(float), true);
-      bufWarpedHid  = ctx.createDefaultBuffer(dstPix * 4 * sizeof(float), true);
+      // Packed FP16x4 (uint2 = 8 B/px) for temporal history & warped buffers (-50% bandwidth, bit-exact)
+      bufHistOutput = ctx.createDefaultBuffer(dstPix * 4 * sizeof(uint16_t), true);
+      bufHistHidden = ctx.createDefaultBuffer(dstPix * 4 * sizeof(uint16_t), true);
+      bufWarpedPrev = ctx.createDefaultBuffer(dstPix * 4 * sizeof(uint16_t), true);
+      bufWarpedHid  = ctx.createDefaultBuffer(dstPix * 4 * sizeof(uint16_t), true);
     }
 
     // U-Net level sizes (add 64 extra padding pixels to every U8 activation buffer so tiled loads never read OOB)

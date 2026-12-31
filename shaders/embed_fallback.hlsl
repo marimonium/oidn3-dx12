@@ -36,17 +36,17 @@ StructuredBuffer<float>  InSpecAlbedo  : register(t3);
 StructuredBuffer<float>  InRoughness   : register(t4);
 StructuredBuffer<float>  InMotionBack  : register(t5);
 StructuredBuffer<float4> InDilatedMDS  : register(t6);
-StructuredBuffer<float4> InHistOutput  : register(t7);
-StructuredBuffer<float4> InHistHidden  : register(t8);
+StructuredBuffer<uint2>  InHistOutput  : register(t7);
+StructuredBuffer<uint2>  InHistHidden  : register(t8);
 StructuredBuffer<float>  InAutoExp     : register(t9);
 ByteAddressBuffer        WeightA       : register(t10); // [inCPadded][64] F16 RowMajor
 StructuredBuffer<float>  BiasA         : register(t11); // [64] F32
 ByteAddressBuffer        WeightB       : register(t12); // [64][32] F16 RowMajor
 StructuredBuffer<float>  BiasB         : register(t13); // [32] F32
 
-RWByteAddressBuffer        OutEmbed      : register(u0); // [tileH/2][tileW/2][128] U8 HWC
-RWStructuredBuffer<float4> OutWarpedPrev : register(u1);
-RWStructuredBuffer<float4> OutWarpedHid  : register(u2);
+RWByteAddressBuffer       OutEmbed      : register(u0); // [tileH/2][tileW/2][128] U8 HWC
+RWStructuredBuffer<uint2> OutWarpedPrev : register(u1);
+RWStructuredBuffer<uint2> OutWarpedHid  : register(u2);
 
 float3 loadColor3(int h, int w) {
     uint base = (uint(h) * srcW + uint(w)) * imgC;
@@ -131,8 +131,8 @@ void evalFullResPixel(uint hDst, uint wDst, float exposureScale, out uint outByt
                     int tx = wFl + kw - 1;
                     bool inside = yIn && (tx >= 0 && tx < int(imgW));
                     float wt = inside ? (ww[kw] * wy) : 0.0f;
-                    float4 vOut = inside ? InHistOutput[uint(ty) * imgW + uint(tx)] : float4(0,0,0,0);
-                    float4 vHid = inside ? InHistHidden[uint(ty) * imgW + uint(tx)] : float4(0,0,0,0);
+                    float4 vOut = inside ? unpackHalf4(InHistOutput[uint(ty) * imgW + uint(tx)]) : float4(0,0,0,0);
+                    float4 vHid = inside ? unpackHalf4(InHistHidden[uint(ty) * imgW + uint(tx)]) : float4(0,0,0,0);
                     sumOut += vOut * wt;
                     sumHid += vHid * wt;
                     bool inner = (kh == 1 || kh == 2) && (kw == 1 || kw == 2);
@@ -149,8 +149,8 @@ void evalFullResPixel(uint hDst, uint wDst, float exposureScale, out uint outByt
             sumHid = clamp(sumHid, minHid, maxHid);
 
             uint pixIdx = hDst * imgW + wDst;
-            OutWarpedPrev[pixIdx] = float4(roundToHalf(sumOut.x), roundToHalf(sumOut.y), roundToHalf(sumOut.z), roundToHalf(sumOut.w));
-            OutWarpedHid[pixIdx]  = float4(roundToHalf(sumHid.x), roundToHalf(sumHid.y), roundToHalf(sumHid.z), roundToHalf(sumHid.w));
+            OutWarpedPrev[pixIdx] = packHalf4(sumOut);
+            OutWarpedHid[pixIdx]  = packHalf4(sumHid);
 
             float3 pOut3 = float3(sumOut.x, (imgC > 1u) ? sumOut.y : sumOut.x, (imgC > 2u) ? sumOut.z : ((imgC > 1u) ? sumOut.y : sumOut.x));
             pOut3 = puForwardNorm(clamp(nanToZero3(pOut3 * exposureScale), 0.0f, OIDN_FLT_MAX), normScale);

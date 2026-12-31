@@ -68,10 +68,10 @@ StructuredBuffer<float>  InNormal      : register(t2);
 StructuredBuffer<float>  InSpecAlbedo  : register(t3);
 StructuredBuffer<float>  InRoughness   : register(t4);
 StructuredBuffer<float>  InMotionBack  : register(t5);
-StructuredBuffer<float4> InDilatedMDS  : register(t6);
-StructuredBuffer<float4> InHistOutput  : register(t7);
-StructuredBuffer<float4> InHistHidden  : register(t8);
-StructuredBuffer<float>  InAutoExp     : register(t9);
+StructuredBuffer<float4>               InDilatedMDS  : register(t6);
+StructuredBuffer<vector<float16_t, 4>> InHistOutput  : register(t7); // [imgH][imgW] native FP16x4 (8B/px)
+StructuredBuffer<vector<float16_t, 4>> InHistHidden  : register(t8); // [imgH][imgW] native FP16x4 (8B/px)
+StructuredBuffer<float>                InAutoExp     : register(t9);
 ByteAddressBuffer        WeightA       : register(t10); // [inCPadded][64] F16 ColMajor or [64][inCPadded] MulOptimal
 #if defined(USE_THREAD_MULOPT)
 ByteAddressBuffer        BiasA         : register(t11); // [64] F32 (VectorRef)
@@ -83,9 +83,9 @@ ByteAddressBuffer        WeightB       : register(t12); // [64][32] F16 ColMajor
 StructuredBuffer<float>  BiasB         : register(t13); // [32] F32
 #endif
 
-RWByteAddressBuffer      OutEmbed      : register(u0); // [tileH/2][tileW/2][128] U8 HWC
-RWStructuredBuffer<float4> OutWarpedPrev : register(u1); // [imgH][imgW] F32(rounded F16)
-RWStructuredBuffer<float4> OutWarpedHid  : register(u2); // [imgH][imgW] F32(rounded F16)
+RWByteAddressBuffer                      OutEmbed      : register(u0); // [tileH/2][tileW/2][128] U8 HWC
+RWStructuredBuffer<vector<float16_t, 4>> OutWarpedPrev : register(u1); // [imgH][imgW] native FP16x4 (8B/px)
+RWStructuredBuffer<vector<float16_t, 4>> OutWarpedHid  : register(u2); // [imgH][imgW] native FP16x4 (8B/px)
 
 // Each wave processes a 2x8 full-res pixel patch = 16 pixels = 1x4 half-res (unshuffled) pixels.
 // Wave32 path uses 4 waves [numthreads(128,1,1)] -> 2x32 full-res = 1x16 half-res per WG,
@@ -213,8 +213,8 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                 int tx = wFl + kw - 1;
                 bool inside = yIn && (tx >= 0 && tx < int(imgW));
                 float wt = inside ? (ww[kw] * wy) : 0.0f;
-                float4 vOut = inside ? InHistOutput[uint(ty) * imgW + uint(tx)] : float4(0,0,0,0);
-                float4 vHid = inside ? InHistHidden[uint(ty) * imgW + uint(tx)] : float4(0,0,0,0);
+                float4 vOut = inside ? float4(InHistOutput[uint(ty) * imgW + uint(tx)]) : float4(0,0,0,0);
+                float4 vHid = inside ? float4(InHistHidden[uint(ty) * imgW + uint(tx)]) : float4(0,0,0,0);
                 sumOut += vOut * wt;
                 sumHid += vHid * wt;
                 bool inner = (kh == 1 || kh == 2) && (kw == 1 || kw == 2);
@@ -231,8 +231,8 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         sumHid = clamp(sumHid, minHid, maxHid);
 
         uint pixIdx = hDst * imgW + wDst;
-        OutWarpedPrev[pixIdx] = float4(roundToHalf(sumOut.x), roundToHalf(sumOut.y), roundToHalf(sumOut.z), roundToHalf(sumOut.w));
-        OutWarpedHid[pixIdx]  = float4(roundToHalf(sumHid.x), roundToHalf(sumHid.y), roundToHalf(sumHid.z), roundToHalf(sumHid.w));
+        OutWarpedPrev[pixIdx] = vector<float16_t, 4>(sumOut);
+        OutWarpedHid[pixIdx]  = vector<float16_t, 4>(sumHid);
 
         float3 pOut3 = float3(sumOut.x, (imgC > 1u) ? sumOut.y : sumOut.x, (imgC > 2u) ? sumOut.z : ((imgC > 1u) ? sumOut.y : sumOut.x));
         pOut3 = puForwardNorm(clamp(nanToZero3(pOut3 * exposureScale), 0.0f, OIDN_FLT_MAX), normScale);
@@ -394,8 +394,8 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                         int tx = wFl + kw - 1;
                         bool inside = yIn && (tx >= 0 && tx < int(imgW));
                         float wt = inside ? (ww[kw] * wy) : 0.0f;
-                        float4 vOut = inside ? InHistOutput[uint(ty) * imgW + uint(tx)] : float4(0,0,0,0);
-                        float4 vHid = inside ? InHistHidden[uint(ty) * imgW + uint(tx)] : float4(0,0,0,0);
+                        float4 vOut = inside ? float4(InHistOutput[uint(ty) * imgW + uint(tx)]) : float4(0,0,0,0);
+                        float4 vHid = inside ? float4(InHistHidden[uint(ty) * imgW + uint(tx)]) : float4(0,0,0,0);
                         sumOut += vOut * wt;
                         sumHid += vHid * wt;
                         bool inner = (kh == 1 || kh == 2) && (kw == 1 || kw == 2);
@@ -412,8 +412,8 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                 sumHid = clamp(sumHid, minHid, maxHid);
 
                 uint pixIdx = hDst * imgW + wDst;
-                OutWarpedPrev[pixIdx] = float4(roundToHalf(sumOut.x), roundToHalf(sumOut.y), roundToHalf(sumOut.z), roundToHalf(sumOut.w));
-                OutWarpedHid[pixIdx]  = float4(roundToHalf(sumHid.x), roundToHalf(sumHid.y), roundToHalf(sumHid.z), roundToHalf(sumHid.w));
+                OutWarpedPrev[pixIdx] = vector<float16_t, 4>(sumOut);
+                OutWarpedHid[pixIdx]  = vector<float16_t, 4>(sumHid);
 
                 float3 pOut3 = float3(sumOut.x, (imgC > 1u) ? sumOut.y : sumOut.x, (imgC > 2u) ? sumOut.z : ((imgC > 1u) ? sumOut.y : sumOut.x));
                 pOut3 = puForwardNorm(clamp(nanToZero3(pOut3 * exposureScale), 0.0f, OIDN_FLT_MAX), normScale);
@@ -500,8 +500,8 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                         int tx = wFl + kw - 1;
                         bool inside = yIn && (tx >= 0 && tx < int(imgW));
                         float wt = inside ? (ww[kw] * wy) : 0.0f;
-                        float4 vOut = inside ? InHistOutput[uint(ty) * imgW + uint(tx)] : float4(0,0,0,0);
-                        float4 vHid = inside ? InHistHidden[uint(ty) * imgW + uint(tx)] : float4(0,0,0,0);
+                        float4 vOut = inside ? float4(InHistOutput[uint(ty) * imgW + uint(tx)]) : float4(0,0,0,0);
+                        float4 vHid = inside ? float4(InHistHidden[uint(ty) * imgW + uint(tx)]) : float4(0,0,0,0);
                         sumOut += vOut * wt;
                         sumHid += vHid * wt;
                         bool inner = (kh == 1 || kh == 2) && (kw == 1 || kw == 2);
@@ -518,8 +518,8 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                 sumHid = clamp(sumHid, minHid, maxHid);
 
                 uint pixIdx = hDst * imgW + wDst;
-                OutWarpedPrev[pixIdx] = float4(roundToHalf(sumOut.x), roundToHalf(sumOut.y), roundToHalf(sumOut.z), roundToHalf(sumOut.w));
-                OutWarpedHid[pixIdx]  = float4(roundToHalf(sumHid.x), roundToHalf(sumHid.y), roundToHalf(sumHid.z), roundToHalf(sumHid.w));
+                OutWarpedPrev[pixIdx] = vector<float16_t, 4>(sumOut);
+                OutWarpedHid[pixIdx]  = vector<float16_t, 4>(sumHid);
 
                 float3 pOut3 = float3(sumOut.x, (imgC > 1u) ? sumOut.y : sumOut.x, (imgC > 2u) ? sumOut.z : ((imgC > 1u) ? sumOut.y : sumOut.x));
                 pOut3 = puForwardNorm(clamp(nanToZero3(pOut3 * exposureScale), 0.0f, OIDN_FLT_MAX), normScale);

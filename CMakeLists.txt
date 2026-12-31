@@ -65,7 +65,8 @@ add_hlsl_shader(conv1x1_fused_dec_mc192_wave.dxil     shaders/conv1x1_fused_lina
 add_hlsl_shader(conv1x1_fused_dec_mc256_wave.dxil     shaders/conv1x1_fused_linalg.hlsl main      cs_6_10 "-HV 202x -enable-16bit-types -DFUSE_TYPE=2 -DFUSE_MC=256")
 add_hlsl_shader(maxpool2x2.dxil                shaders/conv1x1_fallback.hlsl cs_maxpool2x2   cs_6_6  "")
 add_hlsl_shader(conv1x1_fallback.dxil          shaders/conv1x1_fallback.hlsl main            cs_6_6  "")
-add_hlsl_shader(pyramid_build_all.dxil         shaders/input_pyramid.hlsl    cs_build_all    cs_6_6  "")
+add_hlsl_shader(pyramid_build_spatial.dxil     shaders/input_pyramid.hlsl    cs_build_all    cs_6_6  "-DPYRAMID_TEMPORAL=0")
+add_hlsl_shader(pyramid_build_temporal.dxil    shaders/input_pyramid.hlsl    cs_build_all    cs_6_6  "-DPYRAMID_TEMPORAL=1")
 add_hlsl_shader(output_filter_k5.dxil          shaders/output_filter.hlsl    main            cs_6_6  "-DOUTPUT_K=5")
 add_hlsl_shader(output_filter_k3.dxil          shaders/output_filter.hlsl    main            cs_6_6  "-DOUTPUT_K=3")
 
