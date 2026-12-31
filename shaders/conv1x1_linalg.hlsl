@@ -52,6 +52,12 @@ groupshared float gsC[4 * 256]; // 4 waves x 16x16 F32
 groupshared int   gsC[4 * 256]; // 4 waves x 16x16 I32
 #endif
 
+#if CONV1X1_MODE == 2
+// Staging buffer for 2x2 pixel-shuffle coalesced global stores:
+// 2 rowPairs x 2 output rows (gy=0,1) x 32 output cols x up to 8 dwords (32 bytes) = 1024 uints (4 KB)
+groupshared uint gsShuffle[4 * 32 * 8];
+#endif
+
 void emitTile16x16(uint pTile, uint oc0, uint totalPixels, uint cIdxBase, uint lane, float4 sc, float4 bi) {
     if (oc0 >= OCPadded || pTile >= totalPixels) return;
 
@@ -92,36 +98,9 @@ void emitTile16x16(uint pTile, uint oc0, uint totalPixels, uint cIdxBase, uint l
         }
     }
 #elif CONV1X1_MODE == 2
-    {
-        uint c0 = oc0 >> 2;
-        uint outW = W * 2u;
-        for (uint i = lane; i < 64u; i += 32u) {
-            uint p = i >> 2;
-            uint g = i & 3u;
-            uint pIdx = pTile + p;
-            if (pIdx < totalPixels && c0 < featCPadded) {
-                uint h = pIdx / W;
-                uint w = pIdx % W;
-                uint oh = h * 2u + (g >> 1);
-                uint ow = w * 2u + (g & 1u);
-
-                uint packed = 0u;
-                [unroll]
-                for (uint fc = 0u; fc < 4u; ++fc) {
-                    uint rawChLocal = fc * 4u + g;
-                    uint rawChGlobal = oc0 + rawChLocal;
-                    uint e3m4 = 0u;
-                    if (rawChGlobal < OC) {
-                        float v = float(gsC[cIdxBase + p * 16u + rawChLocal]) * ScaleBuf[rawChGlobal] + BiasBuf[rawChGlobal];
-                        e3m4 = floatToE3M4Byte(v);
-                    }
-                    packed |= (e3m4 << (fc * 8u));
-                }
-                uint outByteOff = (oh * outW + ow) * featCPadded + c0;
-                OutDst.Store(outByteOff, packed);
-            }
-        }
-    }
+    // Stage 16 input pixels x 4 sub-pixels (2x2) x 4 feature channels into gsShuffle (LDS)
+    // for subsequent 100%-coalesced linear global stores!
+    // pTile here is unused; rowPair/ocHalf/k are handled directly in main() for zero division.
 #else
     if (mode != 2u) {
         uint dw = lane & 3u;
@@ -197,7 +176,18 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     uint waveId = gidx >> 5;
     uint lane   = gidx & 31u;
 
-#if defined(TILE_OC_256)
+#if CONV1X1_MODE == 2
+    // 2D spatial tile: 4 rows x 16 cols (64 input pixels) x 128 OC
+    uint x0      = gid.x * 16u;
+    uint y0      = gid.y * 4u;
+    uint ocGroup = gid.z * 128u;
+    if (x0 >= W || y0 >= H || ocGroup >= OCPadded) return;
+    uint rowPair = waveId >> 1;
+    uint ocHalf  = waveId & 1u;
+    uint aOff0   = rowPair * 512u;
+    uint aOff1   = aOff0 + 256u;
+    uint ocBase  = ocGroup + ocHalf * 64u;
+#elif defined(TILE_OC_256)
     uint pGroup  = gid.x * 32u;
     uint ocGroup = gid.y * 256u;
     if (pGroup >= totalPixels || ocGroup >= OCPadded) return;
@@ -234,7 +224,17 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 #endif
 
     for (uint ic0 = 0u; ic0 < IC; ic0 += 16u) {
-#if defined(TILE_OC_256)
+#if CONV1X1_MODE == 2
+        for (uint i = gidx; i < 256u; i += 128u) {
+            uint p  = i >> 2;
+            uint dw = i & 3u;
+            uint ry = p >> 4;
+            uint rx = p & 15u;
+            uint iy = y0 + ry;
+            uint ix = x0 + rx;
+            gsA[i] = (iy < H && ix < W) ? InSrc.Load((iy * W + ix) * IC + ic0 + dw * 4u) : 0u;
+        }
+#elif defined(TILE_OC_256)
         {
             uint p  = gidx >> 2;
             uint dw = gidx & 3u;
@@ -279,18 +279,95 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     }
 
     uint cIdxBase = waveId * 256u;
+#if CONV1X1_MODE == 2
+    // LDS-aligned 2x2 pixel-shuffle + coalesced burst global store!
+    // Each rowPair (Waves 0+1 for rows y0+0,y0+1; Waves 2+3 for rows y0+2,y0+3)
+    // stages 2 output rows x 32 output cols x featDw dwords in gsShuffle, then writes
+    // 100%-contiguous 128-byte coalesced bursts per wave to OutDst!
+    uint featDw = featCPadded >> 2;
+    uint outW   = W * 2u;
+    uint g      = lane & 3u; // 0..3 subpixel (gy = g>>1, gx = g&1)
+    uint gy     = g >> 1;
+    uint gx     = g & 1u;
+    uint validOutCols = min(32u, (W - x0) * 2u);
+    uint validDws     = validOutCols * featDw;
+
+    // Preload Scale/Bias for this lane's sub-pixel g across all 4 k tiles (hoisted across both rows!)
+    float4 scK[4];
+    float4 biK[4];
+    [unroll]
+    for (uint k = 0u; k < 4u; ++k) {
+        uint oc0 = ocBase + k * 16u;
+        uint r0 = min(oc0 +  0u + g, OCPadded - 1u);
+        uint r1 = min(oc0 +  4u + g, OCPadded - 1u);
+        uint r2 = min(oc0 +  8u + g, OCPadded - 1u);
+        uint r3 = min(oc0 + 12u + g, OCPadded - 1u);
+        scK[k] = float4(ScaleBuf[r0], ScaleBuf[r1], ScaleBuf[r2], ScaleBuf[r3]);
+        biK[k] = float4(BiasBuf[r0],  BiasBuf[r1],  BiasBuf[r2],  BiasBuf[r3]);
+    }
+
+    // Pass 0: input rows y0 + rowPair*2 (acc0)
+    // Pass 1: input rows y0 + rowPair*2 + 1 (acc1)
+    [unroll]
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint iy = y0 + rowPair * 2u + pass;
+        [unroll]
+        for (uint k = 0u; k < 4u; ++k) {
+            uint oc0 = ocBase + k * 16u;
+            uint outDw = ocHalf * 4u + k;
+            if (pass == 0u) {
+                acc0[k].Store(gsC, cIdxBase, 16u, MatrixLayout::RowMajor);
+            } else {
+                acc1[k].Store(gsC, cIdxBase, 16u, MatrixLayout::RowMajor);
+            }
+            GroupMemoryBarrier();
+
+            if (iy < H && outDw < featDw) {
+                uint ldsRowBase = (rowPair * 2u + gy) * 32u * featDw;
+                [unroll]
+                for (uint step = 0u; step < 2u; ++step) {
+                    uint i = lane + step * 32u;
+                    uint p = i >> 2; // 0..15 input col
+                    if (x0 + p < W) {
+                        uint baseIdx = cIdxBase + p * 16u + g;
+                        float4 v4 = float4(gsC[baseIdx + 0u], gsC[baseIdx + 4u],
+                                           gsC[baseIdx + 8u], gsC[baseIdx + 12u]) * scK[k] + biK[k];
+                        uint e0 = (oc0 +  0u + g < OC) ? floatToE3M4Byte(v4.x) : 0u;
+                        uint e1 = (oc0 +  4u + g < OC) ? floatToE3M4Byte(v4.y) : 0u;
+                        uint e2 = (oc0 +  8u + g < OC) ? floatToE3M4Byte(v4.z) : 0u;
+                        uint e3 = (oc0 + 12u + g < OC) ? floatToE3M4Byte(v4.w) : 0u;
+                        uint packed = e0 | (e1 << 8) | (e2 << 16) | (e3 << 24);
+                        uint outCol = p * 2u + gx;
+                        gsShuffle[ldsRowBase + outCol * featDw + outDw] = packed;
+                    }
+                }
+            }
+            GroupMemoryBarrier();
+        }
+
+        // Wait for both ocHalf waves in each rowPair to finish staging gsShuffle
+        GroupMemoryBarrierWithGroupSync();
+
+        // Coalesced linear global store: ocHalf==0 writes gy=0 row, ocHalf==1 writes gy=1 row!
+        if (iy < H) {
+            uint oh = iy * 2u + ocHalf;
+            uint ldsReadBase = (rowPair * 2u + ocHalf) * 32u * featDw;
+            uint dstRowByteBase = (oh * outW + x0 * 2u) * featCPadded;
+            for (uint d = lane; d < validDws; d += 32u) {
+                OutDst.Store(dstRowByteBase + d * 4u, gsShuffle[ldsReadBase + d]);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+#else
     uint dw = lane & 3u;
     [unroll]
     for (uint k = 0u; k < 4u; ++k) {
         uint oc0 = ocBase + k * 16u;
-#if CONV1X1_MODE == 2
-        float4 sc = float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 bi = float4(0.0f, 0.0f, 0.0f, 0.0f);
-#else
         uint oBase = min(oc0, OCPadded - 16u) + dw * 4u;
         float4 sc = float4(ScaleBuf[oBase + 0u], ScaleBuf[oBase + 1u], ScaleBuf[oBase + 2u], ScaleBuf[oBase + 3u]);
         float4 bi = float4(BiasBuf[oBase + 0u],  BiasBuf[oBase + 1u],  BiasBuf[oBase + 2u],  BiasBuf[oBase + 3u]);
-#endif
+
         acc0[k].Store(gsC, cIdxBase, 16u, MatrixLayout::RowMajor);
         GroupMemoryBarrier();
         emitTile16x16(p0, oc0, totalPixels, cIdxBase, lane, sc, bi);
@@ -301,6 +378,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         emitTile16x16(p0 + 16u, oc0, totalPixels, cIdxBase, lane, sc, bi);
         GroupMemoryBarrier();
     }
+#endif
 }
 
 #else // ThreadGroup scope (e.g. WARP 1.0.23)

@@ -486,7 +486,9 @@ struct Denoiser::Impl {
 
     if (ctx.info().usingLinAlg) {
       if (ctx.info().usingWaveScope) {
-        if (useOc256) {
+        if (convMode == 2u) {
+          cmd->Dispatch(ceilDiv(W, 16u), ceilDiv(H, 4u), ceilDiv(w.OCPadded, 128u));
+        } else if (useOc256) {
           cmd->Dispatch(ceilDiv(H * W, 32u), ceilDiv(w.OCPadded, 256u), 1);
         } else {
           cmd->Dispatch(ceilDiv(H * W, 64u), ceilDiv(w.OCPadded, 128u), 1);
