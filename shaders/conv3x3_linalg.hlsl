@@ -5,6 +5,13 @@
 // Weights layout: [9][OC][IC] ColumnMajor per 3x3 tap (converted on GPU via ConvertLinearAlgebraMatrix).
 // Wave32 path: 4-wave ThreadGroup [numthreads(128,1,1)] covering 4x16 pixels (64 px) x 128 OC
 //              with a shared 6x18 halo tile in LDS (1.7 KB), achieving >10x speedup vs naive 16x16.
+// Compile-time specialization:
+//   USE_WAVE_SCOPE : 4-wave [numthreads(128,1,1)] Wave32 path (else ThreadGroup)
+//   USE_FP8        : FP8_E4M3FN weights/activations (else U8xI8->I32)
+//   CONV3X3_UPSRC  : 0 = plain 3x3 (no InUpSrc branch/regs), 1 = fused UpsampleAdd(InUpSrc) + 3x3
+#if !defined(CONV3X3_UPSRC)
+  #define CONV3X3_UPSRC 0
+#endif
 #include <dx/linalg.h>
 
 using namespace dx::linalg;
@@ -104,22 +111,22 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             uint val = 0u;
             if (ih >= 0 && ih < int(H) && iw >= 0 && iw < int(W)) {
                 uint s = InSrc.Load((uint(ih) * W + uint(iw)) * IC + ic0 + dw * 4u);
-                if (hasUpSrc != 0u) {
-                    uint u = InUpSrc.Load((uint(ih >> 1) * upW + uint(iw >> 1)) * IC + ic0 + dw * 4u);
-#if defined(USE_FP8)
-                    float4 sf = Convert<ComponentType::F32, ComponentType::F8_E4M3FN>(vector<uint, 1>(s)).Data;
-                    float4 uf = Convert<ComponentType::F32, ComponentType::F8_E4M3FN>(vector<uint, 1>(u)).Data;
-                    val = Convert<ComponentType::F8_E4M3FN, ComponentType::F32>(min(sf + uf, 255.0f)).Data.x;
+#if CONV3X3_UPSRC == 1
+                uint u = InUpSrc.Load((uint(ih >> 1) * upW + uint(iw >> 1)) * IC + ic0 + dw * 4u);
+  #if defined(USE_FP8)
+                float4 sf = Convert<ComponentType::F32, ComponentType::F8_E4M3FN>(vector<uint, 1>(s)).Data;
+                float4 uf = Convert<ComponentType::F32, ComponentType::F8_E4M3FN>(vector<uint, 1>(u)).Data;
+                val = Convert<ComponentType::F8_E4M3FN, ComponentType::F32>(min(sf + uf, 255.0f)).Data.x;
+  #else
+                uint b0 = min(255u, (s & 0xFFu) + (u & 0xFFu));
+                uint b1 = min(255u, ((s >> 8) & 0xFFu) + ((u >> 8) & 0xFFu));
+                uint b2 = min(255u, ((s >> 16) & 0xFFu) + ((u >> 16) & 0xFFu));
+                uint b3 = min(255u, ((s >> 24) & 0xFFu) + ((u >> 24) & 0xFFu));
+                val = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  #endif
 #else
-                    uint b0 = min(255u, (s & 0xFFu) + (u & 0xFFu));
-                    uint b1 = min(255u, ((s >> 8) & 0xFFu) + ((u >> 8) & 0xFFu));
-                    uint b2 = min(255u, ((s >> 16) & 0xFFu) + ((u >> 16) & 0xFFu));
-                    uint b3 = min(255u, ((s >> 24) & 0xFFu) + ((u >> 24) & 0xFFu));
-                    val = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                val = s;
 #endif
-                } else {
-                    val = s;
-                }
             }
             gsHalo[i] = val;
         }

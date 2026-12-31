@@ -110,8 +110,11 @@ struct Denoiser::Impl {
   ComPtr<ID3D12PipelineState> psoDisocc;
   ComPtr<ID3D12PipelineState> psoEmbed;
   ComPtr<ID3D12PipelineState> psoConv3x3;
+  ComPtr<ID3D12PipelineState> psoConv3x3UpSrc;
   ComPtr<ID3D12PipelineState> psoConv1x1;
-  ComPtr<ID3D12PipelineState> psoConv1x1Oc256;
+  ComPtr<ID3D12PipelineState> psoConv1x1M0Oc256;
+  ComPtr<ID3D12PipelineState> psoConv1x1M1Oc128;
+  ComPtr<ID3D12PipelineState> psoConv1x1M2Oc128;
   ComPtr<ID3D12PipelineState> psoMaxPool;
   ComPtr<ID3D12PipelineState> psoPyrL0, psoPyrDown;
   ComPtr<ID3D12PipelineState> psoOutputFilter;
@@ -258,15 +261,29 @@ struct Denoiser::Impl {
     psoAutoExpRed   = ctx.createComputePsoFromFile(rsAutoExp.Get(), dir + "autoexposure_reduce.dxil");
     psoAutoExpFinal = ctx.createComputePsoFromFile(rsAutoExp.Get(), dir + "autoexposure_reduce_final.dxil");
     psoDisocc       = ctx.createComputePsoFromFile(rsDisocc.Get(),  dir + "disocclusion.dxil");
-    psoEmbed        = ctx.createComputePsoFromFile(rsEmbed.Get(),
-                                                   dir + (useLinAlg ? ("embed" + laSuffix) : "embed_fallback.dxil"));
-    psoConv3x3      = ctx.createComputePsoFromFile(rsConv3x3.Get(),
-                                                   dir + (useLinAlg ? ("conv3x3" + laSuffix) : "conv3x3_fallback.dxil"));
-    psoConv1x1      = ctx.createComputePsoFromFile(rsConv1x1.Get(),
-                                                   dir + (useLinAlg ? ("conv1x1" + laSuffix) : "conv1x1_fallback.dxil"));
     if (useLinAlg && ctx.info().usingWaveScope) {
-      psoConv1x1Oc256 = ctx.createComputePsoFromFile(
-          rsConv1x1.Get(), dir + "conv1x1_linalg" + precTag + "_oc256_wave.dxil");
+      const std::string modeTag = (mode == FilterMode::Temporal) ? "_temporal" : "_spatial";
+      psoEmbed = ctx.createComputePsoFromFile(
+          rsEmbed.Get(), dir + "embed_linalg" + precTag + modeTag + "_wave.dxil");
+      psoConv3x3 = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + "conv3x3_linalg" + precTag + "_wave.dxil");
+      psoConv3x3UpSrc = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + "conv3x3_linalg" + precTag + "_upsrc_wave.dxil");
+      psoConv1x1 = ctx.createComputePsoFromFile(
+          rsConv1x1.Get(), dir + "conv1x1_linalg" + precTag + "_m0_oc128_wave.dxil");
+      psoConv1x1M0Oc256 = ctx.createComputePsoFromFile(
+          rsConv1x1.Get(), dir + "conv1x1_linalg" + precTag + "_m0_oc256_wave.dxil");
+      psoConv1x1M1Oc128 = ctx.createComputePsoFromFile(
+          rsConv1x1.Get(), dir + "conv1x1_linalg" + precTag + "_m1_oc128_wave.dxil");
+      psoConv1x1M2Oc128 = ctx.createComputePsoFromFile(
+          rsConv1x1.Get(), dir + "conv1x1_linalg" + precTag + "_m2_oc128_wave.dxil");
+    } else {
+      psoEmbed = ctx.createComputePsoFromFile(
+          rsEmbed.Get(), dir + (useLinAlg ? ("embed" + laSuffix) : "embed_fallback.dxil"));
+      psoConv3x3 = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + (useLinAlg ? ("conv3x3" + laSuffix) : "conv3x3_fallback.dxil"));
+      psoConv1x1 = ctx.createComputePsoFromFile(
+          rsConv1x1.Get(), dir + (useLinAlg ? ("conv1x1" + laSuffix) : "conv1x1_fallback.dxil"));
     }
     psoMaxPool      = ctx.createComputePsoFromFile(rsConv1x1.Get(), dir + "maxpool2x2.dxil");
     psoPyrL0        = ctx.createComputePsoFromFile(rsPyramid.Get(), dir + "pyramid_level0.dxil");
@@ -416,7 +433,9 @@ struct Denoiser::Impl {
 
     Conv3x3CB cb{ H, W, w.IC, w.OC, upSrc ? 1u : 0u, upH, upW, 0u };
     cmd->SetComputeRootSignature(rsConv3x3.Get());
-    cmd->SetPipelineState(psoConv3x3.Get());
+    ID3D12PipelineState* conv3x3Pso =
+        (upSrc && psoConv3x3UpSrc) ? psoConv3x3UpSrc.Get() : psoConv3x3.Get();
+    cmd->SetPipelineState(conv3x3Pso);
     cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
     cmd->SetComputeRootShaderResourceView(1, src.gpuAddress());
     cmd->SetComputeRootShaderResourceView(2, upSrc ? upSrc->gpuAddress() : dummyBuf.gpuAddress());
@@ -450,7 +469,13 @@ struct Denoiser::Impl {
     Conv1x1CB cb{ H, W, w.IC, w.OC, w.OCPadded, convMode, featCPadded, w.residualScale };
     const bool useOc256 = ctx.info().usingLinAlg && ctx.info().usingWaveScope && (w.OCPadded > 128u);
     cmd->SetComputeRootSignature(rsConv1x1.Get());
-    cmd->SetPipelineState(useOc256 ? psoConv1x1Oc256.Get() : psoConv1x1.Get());
+    ID3D12PipelineState* conv1x1Pso = psoConv1x1.Get();
+    if (ctx.info().usingLinAlg && ctx.info().usingWaveScope) {
+      if (convMode == 2u)      conv1x1Pso = psoConv1x1M2Oc128.Get();
+      else if (convMode == 1u) conv1x1Pso = psoConv1x1M1Oc128.Get();
+      else if (useOc256)       conv1x1Pso = psoConv1x1M0Oc256.Get();
+    }
+    cmd->SetPipelineState(conv1x1Pso);
     cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
     cmd->SetComputeRootShaderResourceView(1, src.gpuAddress());
     cmd->SetComputeRootShaderResourceView(2, res ? res->gpuAddress() : dummyBuf.gpuAddress());

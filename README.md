@@ -31,14 +31,14 @@ OIDN 3 の全パイプライン（前処理・量子化 KPU-Net 推論・後処�
   - WARP 1.0.23 ソフトウェアラスタライザ: `MatrixScope::ThreadGroup` (`16×16×16`)
   - SM 6.10 未対応環境: SM 6.6 フォールバック
 
-| テストケース | バックエンド / 精度 | 最適化前 (1×1 RowMajor) | 最適化後 (4-Wave + GPU ColMajor) | 倍率 | 品質 |
+| テストケース | バックエンド / 精度 | 最適化前 (1×1 RowMajor) | 最適化後 (4-Wave + ColMajor + DXIL特化) | 倍率 | 品質 |
 |---|---|---|---|---|---|
-| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 31.95 ms | **7.98 ms** | **4.00×** (vs Fallback **18.6×**) | PSNR **43.19 dB** (`最適化前後ビット完全一致`) |
+| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 31.95 ms | **7.67 ms** | **4.17×** (vs Fallback **19.4×**) | PSNR **43.19 dB** (`最適化前後ビット完全一致`) |
 | **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32, FP8_E4M3FN)` | 33.54 ms | **10.60 ms** | **3.16×** | PSNR **39.37 dB** |
 | **Spatial 1024×1024** (`rtvsd`) | `SM6.6 Fallback (INT8)` | 148.51 ms | 148.51 ms | — | — |
-| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 76.52 ms | **20.02 ms** | **3.82×** | PSNR **44.68 dB** (`最適化前後ビット完全一致`) |
-| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32, FP8_E4M3FN)` | 78.21 ms | **19.98 ms** | **3.91×** | PSNR **39.58 dB** |
-| **Temporal 2× (`640×360→1280×720`)** | `SM6.10 LinAlg (Wave32, INT8)` | 33.17 ms | **10.86 ms** | **3.05×** | — |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 76.52 ms | **19.22 ms** | **3.98×** | PSNR **44.68 dB** (`最適化前後ビット完全一致`) |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32, FP8_E4M3FN)` | 78.21 ms | **19.13 ms** | **4.09×** | PSNR **39.58 dB** |
+| **Temporal 2× (`640×360→1280×720`)** | `SM6.10 LinAlg (Wave32, INT8)` | 33.17 ms | **7.69 ms** | **4.31×** | `最適化前後ビット完全一致` |
 | **Temporal 2× (`640×360→1280×720`)** | `SM6.10 LinAlg (Wave32, FP8_E4M3FN)` | 36.25 ms | **9.97 ms** | **3.64×** | vs INT8 **49.26 dB** |
 
 > ※ ノイズ入力の PSNR は約 19.6 dB。FP8 版は INT8 向けに QAT 学習された公式 `.tza` をロード時に E4M3FN へ PTQ 変換して推論しています。

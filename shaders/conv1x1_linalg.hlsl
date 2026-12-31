@@ -8,6 +8,12 @@
 // Wave32 path: 4-wave ThreadGroup [numthreads(128,1,1)]:
 //   - TILE_OC_256 (OCPadded > 128): 32 pixels x 256 OC (4 waves x 32px x 64oc), reads InSrc ONCE!
 //   - default     (OCPadded <= 128): 64 pixels x 128 OC (2 px-halves x 2 oc-halves, each wave 32px x 64oc)!
+// Compile-time specialization for Wave32 path:
+//   CONV1X1_MODE = 0 (plain expd), 1 (residual proj), 2 (fe_conv E3M4 + pixel_shuffle),
+//   or -1 (dynamic runtime CBV mode, used for ThreadGroup / generic fallback).
+#if !defined(CONV1X1_MODE)
+  #define CONV1X1_MODE -1
+#endif
 #include <dx/linalg.h>
 #include "common.hlsli"
 
@@ -49,6 +55,74 @@ groupshared int   gsC[4 * 256]; // 4 waves x 16x16 I32
 void emitTile16x16(uint pTile, uint oc0, uint totalPixels, uint cIdxBase, uint lane, float4 sc, float4 bi) {
     if (oc0 >= OCPadded || pTile >= totalPixels) return;
 
+#if CONV1X1_MODE == 0 || CONV1X1_MODE == 1
+    {
+        uint dw = lane & 3u;
+        uint cBase = dw * 4u;
+        uint oBase = oc0 + cBase;
+        if (oBase < OC) {
+            [unroll]
+            for (uint step = 0u; step < 2u; ++step) {
+                uint i = lane + step * 32u;
+                uint p = i >> 2;
+                uint pIdx = pTile + p;
+                if (pIdx < totalPixels) {
+                    uint baseIdx = cIdxBase + p * 16u + cBase;
+                    float4 v4 = float4(gsC[baseIdx + 0u], gsC[baseIdx + 1u], gsC[baseIdx + 2u], gsC[baseIdx + 3u]) * sc + bi;
+#if CONV1X1_MODE == 1
+                    uint resWord = InRes.Load(pIdx * OC + oBase);
+  #if defined(USE_FP8)
+                    float4 rf = Convert<ComponentType::F32, ComponentType::F8_E4M3FN>(vector<uint, 1>(resWord)).Data;
+                    v4 += rf * resScale;
+  #else
+                    float4 rf = float4(resWord & 0xFFu, (resWord >> 8) & 0xFFu,
+                                       (resWord >> 16) & 0xFFu, (resWord >> 24) & 0xFFu);
+                    v4 += rf * resScale;
+  #endif
+#endif
+#if defined(USE_FP8)
+                    uint packed = Convert<ComponentType::F8_E4M3FN, ComponentType::F32>(clamp(v4, 0.0f, 255.0f)).Data.x;
+#else
+                    uint4 q4 = uint4(clamp(round(v4), 0.0f, 255.0f));
+                    uint packed = q4.x | (q4.y << 8) | (q4.z << 16) | (q4.w << 24);
+#endif
+                    OutDst.Store(pIdx * OC + oBase, packed);
+                }
+            }
+        }
+    }
+#elif CONV1X1_MODE == 2
+    {
+        uint c0 = oc0 >> 2;
+        uint outW = W * 2u;
+        for (uint i = lane; i < 64u; i += 32u) {
+            uint p = i >> 2;
+            uint g = i & 3u;
+            uint pIdx = pTile + p;
+            if (pIdx < totalPixels && c0 < featCPadded) {
+                uint h = pIdx / W;
+                uint w = pIdx % W;
+                uint oh = h * 2u + (g >> 1);
+                uint ow = w * 2u + (g & 1u);
+
+                uint packed = 0u;
+                [unroll]
+                for (uint fc = 0u; fc < 4u; ++fc) {
+                    uint rawChLocal = fc * 4u + g;
+                    uint rawChGlobal = oc0 + rawChLocal;
+                    uint e3m4 = 0u;
+                    if (rawChGlobal < OC) {
+                        float v = float(gsC[cIdxBase + p * 16u + rawChLocal]) * ScaleBuf[rawChGlobal] + BiasBuf[rawChGlobal];
+                        e3m4 = floatToE3M4Byte(v);
+                    }
+                    packed |= (e3m4 << (fc * 8u));
+                }
+                uint outByteOff = (oh * outW + ow) * featCPadded + c0;
+                OutDst.Store(outByteOff, packed);
+            }
+        }
+    }
+#else
     if (mode != 2u) {
         uint dw = lane & 3u;
         uint cBase = dw * 4u;
@@ -113,6 +187,7 @@ void emitTile16x16(uint pTile, uint oc0, uint totalPixels, uint cIdxBase, uint l
             }
         }
     }
+#endif
 }
 
 [WaveSize(32)]
@@ -208,10 +283,14 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     [unroll]
     for (uint k = 0u; k < 4u; ++k) {
         uint oc0 = ocBase + k * 16u;
+#if CONV1X1_MODE == 2
+        float4 sc = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 bi = float4(0.0f, 0.0f, 0.0f, 0.0f);
+#else
         uint oBase = min(oc0, OCPadded - 16u) + dw * 4u;
         float4 sc = float4(ScaleBuf[oBase + 0u], ScaleBuf[oBase + 1u], ScaleBuf[oBase + 2u], ScaleBuf[oBase + 3u]);
         float4 bi = float4(BiasBuf[oBase + 0u],  BiasBuf[oBase + 1u],  BiasBuf[oBase + 2u],  BiasBuf[oBase + 3u]);
-
+#endif
         acc0[k].Store(gsC, cIdxBase, 16u, MatrixLayout::RowMajor);
         GroupMemoryBarrier();
         emitTile16x16(p0, oc0, totalPixels, cIdxBase, lane, sc, bi);

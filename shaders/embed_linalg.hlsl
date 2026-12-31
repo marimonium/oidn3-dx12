@@ -4,6 +4,13 @@
 // Supports both Spatial (IC=16 padded from 9, MC=64, OC=32 -> 128 unshuffled)
 // and Temporal (IC=32 padded from 26, MC=64, OC=32 -> 128 unshuffled).
 
+// Compile-time specialization:
+//   EMBED_TEMPORAL = 0 (Spatial: 16ch, no Catmull-Rom warp/regs),
+//                    1 (Temporal: 32ch + 16-tap Catmull-Rom history warp),
+//                   -1 (dynamic runtime CBV temporal flag)
+#if !defined(EMBED_TEMPORAL)
+  #define EMBED_TEMPORAL -1
+#endif
 #include <dx/linalg.h>
 #include "common.hlsli"
 
@@ -64,8 +71,12 @@ RWStructuredBuffer<float4> OutWarpedPrev : register(u1); // [imgH][imgW] F32(rou
 RWStructuredBuffer<float4> OutWarpedHid  : register(u2); // [imgH][imgW] F32(rounded F16)
 
 // One threadgroup processes a 2x8 full-res pixel patch = 16 pixels = 1x4 half-res (unshuffled) pixels!
-// 16 pixels x 32 max input channels in F16
-groupshared float16_t gsIn[16 * 32];
+#if EMBED_TEMPORAL == 0
+  #define GS_IN_STRIDE 16u
+#else
+  #define GS_IN_STRIDE 32u
+#endif
+groupshared float16_t gsIn[16 * GS_IN_STRIDE];
 groupshared float16_t gsMid[16 * 64];
 groupshared float     gsAcc[16 * 16];
 groupshared uint      gsOutPacked[4 * 32]; // 4 unshuffled pixels x 128 bytes = 128 uints
@@ -104,32 +115,35 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 
         // Zero initialize
         [unroll]
-        for (uint k = 0; k < 32u; ++k)
-            gsIn[gidx * 32u + k] = float16_t(0.0h);
+        for (uint k = 0; k < GS_IN_STRIDE; ++k)
+            gsIn[gidx * GS_IN_STRIDE + k] = float16_t(0.0h);
 
         if (hDst < imgH && wDst < imgW) {
-            if (temporal == 0u) {
+#if EMBED_TEMPORAL == 0
+            {
                 float3 col = clamp(nanToZero3(loadColor3(int(hDst), int(wDst)) * exposureScale), 0.0f, OIDN_FLT_MAX);
                 col = puForwardNorm(col, normScale);
-                gsIn[gidx * 32u + 0u] = float16_t(col.x);
-                gsIn[gidx * 32u + 1u] = float16_t(col.y);
-                gsIn[gidx * 32u + 2u] = float16_t(col.z);
+                gsIn[gidx * GS_IN_STRIDE + 0u] = float16_t(col.x);
+                gsIn[gidx * GS_IN_STRIDE + 1u] = float16_t(col.y);
+                gsIn[gidx * GS_IN_STRIDE + 2u] = float16_t(col.z);
 
                 uint ch = 3u;
                 if (hasAlbedo != 0u) {
                     float3 alb = clamp(nanToZero3(loadRGB(InAlbedo, int(hDst), int(wDst))), 0.0f, 1.0f);
-                    gsIn[gidx * 32u + ch + 0u] = float16_t(alb.x);
-                    gsIn[gidx * 32u + ch + 1u] = float16_t(alb.y);
-                    gsIn[gidx * 32u + ch + 2u] = float16_t(alb.z);
+                    gsIn[gidx * GS_IN_STRIDE + ch + 0u] = float16_t(alb.x);
+                    gsIn[gidx * GS_IN_STRIDE + ch + 1u] = float16_t(alb.y);
+                    gsIn[gidx * GS_IN_STRIDE + ch + 2u] = float16_t(alb.z);
                     ch += 3u;
                 }
                 if (hasNormal != 0u) {
                     float3 nrm = clamp(nanToZero3(loadRGB(InNormal, int(hDst), int(wDst))), -1.0f, 1.0f) * 0.5f + 0.5f;
-                    gsIn[gidx * 32u + ch + 0u] = float16_t(nrm.x);
-                    gsIn[gidx * 32u + ch + 1u] = float16_t(nrm.y);
-                    gsIn[gidx * 32u + ch + 2u] = float16_t(nrm.z);
+                    gsIn[gidx * GS_IN_STRIDE + ch + 0u] = float16_t(nrm.x);
+                    gsIn[gidx * GS_IN_STRIDE + ch + 1u] = float16_t(nrm.y);
+                    gsIn[gidx * GS_IN_STRIDE + ch + 2u] = float16_t(nrm.z);
                 }
-            } else {
+            }
+#elif EMBED_TEMPORAL == 1
+            {
                 // Temporal: nearest unjittered resample + Catmull-Rom clamp warp of history
                 float wSrcF = (float(wDst) + 0.5f) * invScaleX + jitterX;
                 float hSrcF = (float(hDst) + 0.5f) * invScaleY + jitterY;
@@ -200,7 +214,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                 float3 pOut3 = float3(sumOut.x, (imgC > 1u) ? sumOut.y : sumOut.x, (imgC > 2u) ? sumOut.z : ((imgC > 1u) ? sumOut.y : sumOut.x));
                 pOut3 = puForwardNorm(clamp(nanToZero3(pOut3 * exposureScale), 0.0f, OIDN_FLT_MAX), normScale);
 
-                uint base = gidx * 32u;
+                uint base = gidx * GS_IN_STRIDE;
                 gsIn[base +  0u] = float16_t(col.x);  gsIn[base +  1u] = float16_t(col.y);  gsIn[base +  2u] = float16_t(col.z);
                 gsIn[base +  3u] = float16_t(dalb.x); gsIn[base +  4u] = float16_t(dalb.y); gsIn[base +  5u] = float16_t(dalb.z);
                 gsIn[base +  6u] = float16_t(salb.x); gsIn[base +  7u] = float16_t(salb.y); gsIn[base +  8u] = float16_t(salb.z);
@@ -216,6 +230,114 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                 gsIn[base + 22u] = float16_t(sumHid.x); gsIn[base + 23u] = float16_t(sumHid.y);
                 gsIn[base + 24u] = float16_t(sumHid.z); gsIn[base + 25u] = float16_t(sumHid.w);
             }
+#else
+            if (temporal == 0u) {
+                float3 col = clamp(nanToZero3(loadColor3(int(hDst), int(wDst)) * exposureScale), 0.0f, OIDN_FLT_MAX);
+                col = puForwardNorm(col, normScale);
+                gsIn[gidx * 32u + 0u] = float16_t(col.x);
+                gsIn[gidx * 32u + 1u] = float16_t(col.y);
+                gsIn[gidx * 32u + 2u] = float16_t(col.z);
+
+                uint ch = 3u;
+                if (hasAlbedo != 0u) {
+                    float3 alb = clamp(nanToZero3(loadRGB(InAlbedo, int(hDst), int(wDst))), 0.0f, 1.0f);
+                    gsIn[gidx * 32u + ch + 0u] = float16_t(alb.x);
+                    gsIn[gidx * 32u + ch + 1u] = float16_t(alb.y);
+                    gsIn[gidx * 32u + ch + 2u] = float16_t(alb.z);
+                    ch += 3u;
+                }
+                if (hasNormal != 0u) {
+                    float3 nrm = clamp(nanToZero3(loadRGB(InNormal, int(hDst), int(wDst))), -1.0f, 1.0f) * 0.5f + 0.5f;
+                    gsIn[gidx * 32u + ch + 0u] = float16_t(nrm.x);
+                    gsIn[gidx * 32u + ch + 1u] = float16_t(nrm.y);
+                    gsIn[gidx * 32u + ch + 2u] = float16_t(nrm.z);
+                }
+            } else {
+                float wSrcF = (float(wDst) + 0.5f) * invScaleX + jitterX;
+                float hSrcF = (float(hDst) + 0.5f) * invScaleY + jitterY;
+                float wSrcFl = floor(wSrcF);
+                float hSrcFl = floor(hSrcF);
+                int wSrc = clamp(int(wSrcFl), 0, int(srcW) - 1);
+                int hSrc = clamp(int(hSrcFl), 0, int(srcH) - 1);
+
+                float3 col = clamp(nanToZero3(loadColor3(hSrc, wSrc) * exposureScale), 0.0f, OIDN_FLT_MAX);
+                col = puForwardNorm(col, normScale);
+                float3 dalb = clamp(nanToZero3(loadRGB(InAlbedo, hSrc, wSrc)), 0.0f, 1.0f);
+                float3 salb = clamp(nanToZero3(loadRGB(InSpecAlbedo, hSrc, wSrc)), 0.0f, 1.0f);
+                float3 nrm  = clamp(nanToZero3(loadRGB(InNormal, hSrc, wSrc)), -1.0f, 1.0f) * 0.5f + 0.5f;
+                float  rgh  = clamp(nanToZero(InRoughness[uint(hSrc) * srcW + uint(wSrc)]), 0.0f, 1.0f);
+
+                float4 mds = InDilatedMDS[uint(hSrc) * srcW + uint(wSrc)];
+                uint mvIdx = (uint(hSrc) * srcW + uint(wSrc)) * 3u;
+                float rawMx = clamp(nanToZero(InMotionBack[mvIdx + 0u] * motionScaleX), -OIDN_HLF_MAX, OIDN_HLF_MAX);
+                float rawMy = clamp(nanToZero(InMotionBack[mvIdx + 1u] * motionScaleY), -OIDN_HLF_MAX, OIDN_HLF_MAX);
+                float spX = rawMx * upscaleX;
+                float spY = rawMy * upscaleY;
+                float speed = sqrt(spX * spX + spY * spY);
+
+                float wPrev = float(wDst) + mds.x * upscaleX;
+                float hPrev = float(hDst) + mds.y * upscaleY;
+                float wPF = floor(wPrev);
+                float hPF = floor(hPrev);
+                int wFl = int(wPF);
+                int hFl = int(hPF);
+                float ww[4], hw[4];
+                catmullRomWeights(wPrev - wPF, ww);
+                catmullRomWeights(hPrev - hPF, hw);
+
+                float4 sumOut = 0.0f, minOut = 0.0f, maxOut = 0.0f;
+                float4 sumHid = 0.0f, minHid = 0.0f, maxHid = 0.0f;
+                [unroll]
+                for (int kh = 0; kh < 4; ++kh) {
+                    int ty = hFl + kh - 1;
+                    bool yIn = (ty >= 0 && ty < int(imgH));
+                    float wy = yIn ? hw[kh] : 0.0f;
+                    [unroll]
+                    for (int kw = 0; kw < 4; ++kw) {
+                        int tx = wFl + kw - 1;
+                        bool inside = yIn && (tx >= 0 && tx < int(imgW));
+                        float wt = inside ? (ww[kw] * wy) : 0.0f;
+                        float4 vOut = inside ? InHistOutput[uint(ty) * imgW + uint(tx)] : float4(0,0,0,0);
+                        float4 vHid = inside ? InHistHidden[uint(ty) * imgW + uint(tx)] : float4(0,0,0,0);
+                        sumOut += vOut * wt;
+                        sumHid += vHid * wt;
+                        bool inner = (kh == 1 || kh == 2) && (kw == 1 || kw == 2);
+                        if (kh == 1 && kw == 1) {
+                            minOut = maxOut = vOut;
+                            minHid = maxHid = vHid;
+                        } else if (inner) {
+                            minOut = min(minOut, vOut); maxOut = max(maxOut, vOut);
+                            minHid = min(minHid, vHid); maxHid = max(maxHid, vHid);
+                        }
+                    }
+                }
+                sumOut = clamp(sumOut, minOut, maxOut);
+                sumHid = clamp(sumHid, minHid, maxHid);
+
+                uint pixIdx = hDst * imgW + wDst;
+                OutWarpedPrev[pixIdx] = float4(roundToHalf(sumOut.x), roundToHalf(sumOut.y), roundToHalf(sumOut.z), roundToHalf(sumOut.w));
+                OutWarpedHid[pixIdx]  = float4(roundToHalf(sumHid.x), roundToHalf(sumHid.y), roundToHalf(sumHid.z), roundToHalf(sumHid.w));
+
+                float3 pOut3 = float3(sumOut.x, (imgC > 1u) ? sumOut.y : sumOut.x, (imgC > 2u) ? sumOut.z : ((imgC > 1u) ? sumOut.y : sumOut.x));
+                pOut3 = puForwardNorm(clamp(nanToZero3(pOut3 * exposureScale), 0.0f, OIDN_FLT_MAX), normScale);
+
+                uint base = gidx * 32u;
+                gsIn[base +  0u] = float16_t(col.x);  gsIn[base +  1u] = float16_t(col.y);  gsIn[base +  2u] = float16_t(col.z);
+                gsIn[base +  3u] = float16_t(dalb.x); gsIn[base +  4u] = float16_t(dalb.y); gsIn[base +  5u] = float16_t(dalb.z);
+                gsIn[base +  6u] = float16_t(salb.x); gsIn[base +  7u] = float16_t(salb.y); gsIn[base +  8u] = float16_t(salb.z);
+                gsIn[base +  9u] = float16_t(nrm.x);  gsIn[base + 10u] = float16_t(nrm.y);  gsIn[base + 11u] = float16_t(nrm.z);
+                gsIn[base + 12u] = float16_t(rgh);
+                gsIn[base + 13u] = float16_t(mds.z);
+                gsIn[base + 14u] = float16_t(mds.w);
+                gsIn[base + 15u] = float16_t(wSrcF - wSrcFl);
+                gsIn[base + 16u] = float16_t(hSrcF - hSrcFl);
+                gsIn[base + 17u] = float16_t(saturate(speed));
+                gsIn[base + 18u] = float16_t(saturate(speed * (1.0f / 64.0f)));
+                gsIn[base + 19u] = float16_t(pOut3.x); gsIn[base + 20u] = float16_t(pOut3.y); gsIn[base + 21u] = float16_t(pOut3.z);
+                gsIn[base + 22u] = float16_t(sumHid.x); gsIn[base + 23u] = float16_t(sumHid.y);
+                gsIn[base + 24u] = float16_t(sumHid.z); gsIn[base + 25u] = float16_t(sumHid.w);
+            }
+#endif
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -226,6 +348,31 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     [unroll] for (uint k = 0u; k < 4u; ++k)
         accA[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
 
+#if EMBED_TEMPORAL == 0
+    {
+        auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
+            gsIn, 0u, 16u, MatrixLayout::RowMajor);
+        [unroll] for (uint k = 0u; k < 4u; ++k) {
+            uint ocTile = k * 16u;
+            uint wOffBytes = (ocTile * 16u) * 2u;
+            auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
+                WeightA, wOffBytes, 16u * 2u, MatrixLayout::ColMajor);
+            accA[k].MultiplyAccumulate(matA, matB);
+        }
+    }
+#elif EMBED_TEMPORAL == 1
+    [unroll] for (uint icTile = 0u; icTile < 32u; icTile += 16u) {
+        auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
+            gsIn, icTile, 32u, MatrixLayout::RowMajor);
+        [unroll] for (uint k = 0u; k < 4u; ++k) {
+            uint ocTile = k * 16u;
+            uint wOffBytes = (ocTile * 32u + icTile) * 2u;
+            auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
+                WeightA, wOffBytes, 32u * 2u, MatrixLayout::ColMajor);
+            accA[k].MultiplyAccumulate(matA, matB);
+        }
+    }
+#else
     for (uint icTile = 0u; icTile < inCPadded; icTile += 16u) {
         auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
             gsIn, icTile, 32u, MatrixLayout::RowMajor);
@@ -237,6 +384,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             accA[k].MultiplyAccumulate(matA, matB);
         }
     }
+#endif
     [unroll] for (uint k = 0u; k < 4u; ++k) {
         uint ocTile = k * 16u;
         accA[k].Store(gsAcc, 0u, 16u, MatrixLayout::RowMajor);
