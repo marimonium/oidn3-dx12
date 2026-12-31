@@ -496,8 +496,10 @@ struct Denoiser::Impl {
     ctx.uploadBufferSync(bufAeResult, &initExp, sizeof(float));
   }
 
-  void ensureBuffers(uint32_t imgW, uint32_t imgH, uint32_t srcW, uint32_t srcH, uint32_t imgC) {
-    if (imgW == allocImgW && imgH == allocImgH && srcW == allocSrcW && srcH == allocSrcH && imgC == allocImgC)
+  void ensureBuffers(uint32_t imgW, uint32_t imgH, uint32_t srcW, uint32_t srcH, uint32_t imgC,
+                     bool allocHostIO = true) {
+    if (imgW == allocImgW && imgH == allocImgH && srcW == allocSrcW && srcH == allocSrcH &&
+        imgC == allocImgC && (!allocHostIO || bufColor.resource))
       return;
 
     allocImgW = imgW; allocImgH = imgH;
@@ -510,10 +512,12 @@ struct Denoiser::Impl {
     const uint64_t srcPix = static_cast<uint64_t>(srcW) * srcH;
     const uint64_t dstPix = static_cast<uint64_t>(imgW) * imgH;
 
-    bufColor  = ctx.createDefaultBuffer(srcPix * imgC * sizeof(float), false);
-    bufAlbedo = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
-    bufNormal = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
-    bufOutput = ctx.createDefaultBuffer(dstPix * imgC * sizeof(float), true);
+    if (allocHostIO) {
+      bufColor  = ctx.createDefaultBuffer(srcPix * imgC * sizeof(float), false);
+      bufAlbedo = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
+      bufNormal = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
+      bufOutput = ctx.createDefaultBuffer(dstPix * imgC * sizeof(float), true);
+    }
 
     // Autoexposure scratch
     uint32_t binsW = ceilDiv(srcW, 16u);
@@ -525,10 +529,12 @@ struct Denoiser::Impl {
     bufAeCounts = ctx.createDefaultBuffer(aeGroups * sizeof(int32_t), true);
 
     if (mode == FilterMode::Temporal) {
-      bufSpecAlbedo = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
-      bufRoughness  = ctx.createDefaultBuffer(srcPix * 1 * sizeof(float), false);
-      bufDepth      = ctx.createDefaultBuffer(srcPix * 1 * sizeof(float), false);
-      bufMotion     = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
+      if (allocHostIO) {
+        bufSpecAlbedo = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
+        bufRoughness  = ctx.createDefaultBuffer(srcPix * 1 * sizeof(float), false);
+        bufDepth      = ctx.createDefaultBuffer(srcPix * 1 * sizeof(float), false);
+        bufMotion     = ctx.createDefaultBuffer(srcPix * 3 * sizeof(float), false);
+      }
 
       bufDilatedMDS = ctx.createDefaultBuffer(srcPix * 4 * sizeof(float), true);
       bufPrevDepthA = ctx.createDefaultBuffer(srcPix * sizeof(float), true);
@@ -588,6 +594,12 @@ struct Denoiser::Impl {
     prevJitterX = 0.0f;
     prevJitterY = 0.0f;
     prevAutoExp = false;
+    if (mode == FilterMode::Temporal && bufHistOutput.resource) {
+      ctx.zeroBuffer(bufHistOutput);
+      ctx.zeroBuffer(bufHistHidden);
+      ctx.zeroBuffer(bufPrevDepthA);
+      ctx.zeroBuffer(bufPrevDepthB);
+    }
   }
 
   void dispatchConv3x3(const char* passName, GpuBuffer& src, GpuBuffer* upSrc, const ConvWeightsGpu& w,
@@ -832,59 +844,45 @@ struct Denoiser::Impl {
     }
   }
 
-  double execute(const FrameInputs& inputs, const ImageView& output) {
-    if (!inputs.color.valid() || !output.valid())
-      throw std::invalid_argument("color and output images are required");
-    if (inputs.color.channels != output.channels || inputs.color.channels < 1 || inputs.color.channels > 4)
-      throw std::invalid_argument("invalid or mismatched image channels");
+  struct BoundIO {
+    D3D12_GPU_VIRTUAL_ADDRESS color = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS albedo = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS specAlbedo = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS normal = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS roughness = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS depth = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS motion = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS output = 0;
+    bool hasAlbedo = false;
+    bool hasNormal = false;
+    bool transitionInternalIO = true;
+  };
 
-    const uint32_t srcW = static_cast<uint32_t>(inputs.color.width);
-    const uint32_t srcH = static_cast<uint32_t>(inputs.color.height);
-    const uint32_t imgW = static_cast<uint32_t>(output.width);
-    const uint32_t imgH = static_cast<uint32_t>(output.height);
-    const uint32_t imgC = static_cast<uint32_t>(output.channels);
+  struct PipelineParams {
+    uint32_t srcW = 0, srcH = 0, imgW = 0, imgH = 0, imgC = 3;
+    std::optional<float> exposure;
+    bool hwDepth = false;
+    bool invertedDepth = false;
+    float cameraNear = 0.0f;
+    float cameraFar = 0.0f;
+    float jitterX = 0.0f;
+    float jitterY = 0.0f;
+    float motionScaleX = 1.0f;
+    float motionScaleY = 1.0f;
+  };
 
-    ensureBuffers(imgW, imgH, srcW, srcH, imgC);
-
-    if (inputs.resetHistory) resetHistory();
-
-    // Upload per-frame host inputs
-    const uint64_t srcPix = static_cast<uint64_t>(srcW) * srcH;
-    ctx.uploadBufferSync(bufColor, inputs.color.data, srcPix * imgC * sizeof(float));
-    if (inputs.albedo.valid())
-      ctx.uploadBufferSync(bufAlbedo, inputs.albedo.data, srcPix * 3 * sizeof(float));
-    if (inputs.normal.valid())
-      ctx.uploadBufferSync(bufNormal, inputs.normal.data, srcPix * 3 * sizeof(float));
-
-    if (mode == FilterMode::Temporal) {
-      if (!inputs.albedo.valid() || !inputs.specularAlbedo.valid() || !inputs.normal.valid() ||
-          !inputs.roughness.valid() || !inputs.depth.valid() || !inputs.motionBack.valid()) {
-        throw std::invalid_argument("Temporal mode requires diffuseAlbedo, specularAlbedo, normal, roughness, depth, and motionBack");
-      }
-      ctx.uploadBufferSync(bufSpecAlbedo, inputs.specularAlbedo.data, srcPix * 3 * sizeof(float));
-      ctx.uploadBufferSync(bufRoughness,  inputs.roughness.data,      srcPix * 1 * sizeof(float));
-      ctx.uploadBufferSync(bufDepth,      inputs.depth.data,          srcPix * 1 * sizeof(float));
-      ctx.uploadBufferSync(bufMotion,     inputs.motionBack.data,     srcPix * 3 * sizeof(float));
-
-      if (frameIndex == 0) {
-        ctx.zeroBuffer(bufHistOutput);
-        ctx.zeroBuffer(bufHistHidden);
-        ctx.zeroBuffer(bufPrevDepthA);
-        ctx.zeroBuffer(bufPrevDepthB);
-      }
-    }
-
-    const bool hasFixedExp = inputs.exposure.has_value() && !std::isnan(inputs.exposure.value());
+  void recordPipeline(const BoundIO& io, const PipelineParams& p) {
+    const uint32_t srcW = p.srcW, srcH = p.srcH, imgW = p.imgW, imgH = p.imgH, imgC = p.imgC;
+    const bool hasFixedExp = p.exposure.has_value() && !std::isnan(p.exposure.value());
     const float invScaleX = static_cast<float>(srcW) / static_cast<float>(imgW);
     const float invScaleY = static_cast<float>(srcH) / static_cast<float>(imgH);
     const float upscaleX  = static_cast<float>(imgW) / static_cast<float>(srcW);
     const float upscaleY  = static_cast<float>(imgH) / static_cast<float>(srcH);
-    const float frameMotionScaleX = (mode == FilterMode::Temporal && frameIndex > 0) ? inputs.motionScaleX : 0.0f;
-    const float frameMotionScaleY = (mode == FilterMode::Temporal && frameIndex > 0) ? inputs.motionScaleY : 0.0f;
+    const float frameMotionScaleX = (mode == FilterMode::Temporal && frameIndex > 0) ? p.motionScaleX : 0.0f;
+    const float frameMotionScaleY = (mode == FilterMode::Temporal && frameIndex > 0) ? p.motionScaleY : 0.0f;
     const float frameAccumScale   = (mode == FilterMode::Temporal && frameIndex > 0) ? accumScale : 0.0f;
     const float frameDisoccThresh = (mode == FilterMode::Temporal && frameIndex > 0) ? disoccThreshold : 0.0f;
 
-    ctx.beginCommands();
     auto* cmd = ctx.cmdList();
     {
       const char* frameMarker = (mode == FilterMode::Temporal) ? "OIDN3_KPU_Net_Temporal" : "OIDN3_KPU_Net_Spatial";
@@ -900,7 +898,8 @@ struct Denoiser::Impl {
       uint32_t aeGroups = std::min(ceilDiv(numBins, 256u), 256u);
       float smooth = (mode == FilterMode::Temporal && prevAutoExp) ? 0.05f : 1.0f;
 
-      ctx.queueTransition(bufColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      if (io.transitionInternalIO)
+        ctx.queueTransition(bufColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       ctx.queueTransition(bufAeBins, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       ctx.queueTransition(bufAeSums, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       ctx.queueTransition(bufAeCounts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -910,7 +909,7 @@ struct Denoiser::Impl {
       AutoexposureCB cb{ srcW, srcH, imgC, binsW, binsH, numBins, aeGroups, smooth };
       cmd->SetComputeRootSignature(rsAutoExp.Get());
       cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
-      cmd->SetComputeRootShaderResourceView(1, bufColor.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(1, io.color);
       cmd->SetComputeRootUnorderedAccessView(2, bufAeBins.gpuAddress());
       cmd->SetComputeRootUnorderedAccessView(3, bufAeSums.gpuAddress());
       cmd->SetComputeRootUnorderedAccessView(4, bufAeCounts.gpuAddress());
@@ -938,31 +937,33 @@ struct Denoiser::Impl {
       GpuBuffer& prevDepthWrite = even ? bufPrevDepthB : bufPrevDepthA;
 
       float m22 = 0.0f, m32 = 0.0f;
-      if (inputs.hwDepth) {
-        float revM22 = std::isinf(inputs.cameraFar) ? 0.0f : (inputs.cameraNear / (inputs.cameraNear - inputs.cameraFar));
-        float revM32 = std::isinf(inputs.cameraFar) ? inputs.cameraNear : (inputs.cameraNear * inputs.cameraFar / (inputs.cameraFar - inputs.cameraNear));
-        m22 = inputs.invertedDepth ? revM22 : (1.0f - revM22);
-        m32 = inputs.invertedDepth ? revM32 : -revM32;
+      if (p.hwDepth) {
+        float revM22 = std::isinf(p.cameraFar) ? 0.0f : (p.cameraNear / (p.cameraNear - p.cameraFar));
+        float revM32 = std::isinf(p.cameraFar) ? p.cameraNear : (p.cameraNear * p.cameraFar / (p.cameraFar - p.cameraNear));
+        m22 = p.invertedDepth ? revM22 : (1.0f - revM22);
+        m32 = p.invertedDepth ? revM32 : -revM32;
       }
 
-      ctx.queueTransition(bufMotion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.queueTransition(bufDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      if (io.transitionInternalIO) {
+        ctx.queueTransition(bufMotion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(bufDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      }
       ctx.queueTransition(prevDepthRead, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       ctx.queueTransition(bufDilatedMDS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       ctx.queueTransition(prevDepthWrite, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       ctx.flushBarriers();
 
       DisocclusionCB cb{
-        srcW, srcH, inputs.hwDepth ? 1u : 0u, 0u,
-        inputs.jitterX, inputs.jitterY, prevJitterX, prevJitterY,
+        srcW, srcH, p.hwDepth ? 1u : 0u, 0u,
+        p.jitterX, p.jitterY, prevJitterX, prevJitterY,
         frameMotionScaleX, frameMotionScaleY, frameDisoccThresh, m22,
         m32, 0.0f, 0.0f, 0.0f
       };
       cmd->SetComputeRootSignature(rsDisocc.Get());
       cmd->SetPipelineState(psoDisocc.Get());
       cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
-      cmd->SetComputeRootShaderResourceView(1, bufMotion.gpuAddress());
-      cmd->SetComputeRootShaderResourceView(2, bufDepth.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(1, io.motion);
+      cmd->SetComputeRootShaderResourceView(2, io.depth);
       cmd->SetComputeRootShaderResourceView(3, prevDepthRead.gpuAddress());
       cmd->SetComputeRootUnorderedAccessView(4, bufDilatedMDS.gpuAddress());
       cmd->SetComputeRootUnorderedAccessView(5, prevDepthWrite.gpuAddress());
@@ -973,14 +974,18 @@ struct Denoiser::Impl {
     // 3. InputEmbed (SM 6.10 LinearAlgebra or Fallback)
     {
       ctx.beginPass("input_embed");
-      ctx.queueTransition(bufColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.queueTransition(bufAlbedo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.queueTransition(bufNormal, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      if (io.transitionInternalIO) {
+        ctx.queueTransition(bufColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(bufAlbedo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(bufNormal, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      }
       ctx.queueTransition(bufAeResult, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       ctx.queueTransition(bufSkip0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       if (mode == FilterMode::Temporal) {
-        ctx.queueTransition(bufSpecAlbedo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ctx.queueTransition(bufRoughness, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (io.transitionInternalIO) {
+          ctx.queueTransition(bufSpecAlbedo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+          ctx.queueTransition(bufRoughness, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
         ctx.queueTransition(bufDilatedMDS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ctx.queueTransition(bufHistOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ctx.queueTransition(bufHistHidden, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -992,23 +997,23 @@ struct Denoiser::Impl {
       EmbedCB cb{
         imgW, imgH, srcW, srcH, tileW, tileH, imgC, embedInCPadded,
         (mode == FilterMode::Temporal) ? 1u : 0u,
-        inputs.albedo.valid() ? 1u : 0u,
-        inputs.normal.valid() ? 1u : 0u,
+        io.hasAlbedo ? 1u : 0u,
+        io.hasNormal ? 1u : 0u,
         hasFixedExp ? 0u : 1u,
-        hasFixedExp ? inputs.exposure.value() : 1.0f,
-        puNormScale, inputs.jitterX, inputs.jitterY,
+        hasFixedExp ? p.exposure.value() : 1.0f,
+        puNormScale, p.jitterX, p.jitterY,
         invScaleX, invScaleY, upscaleX, upscaleY,
         frameMotionScaleX, frameMotionScaleY, 0u, 0u
       };
       cmd->SetComputeRootSignature(rsEmbed.Get());
       cmd->SetPipelineState(psoEmbed.Get());
       cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
-      cmd->SetComputeRootShaderResourceView(1,  bufColor.gpuAddress());
-      cmd->SetComputeRootShaderResourceView(2,  bufAlbedo.gpuAddress());
-      cmd->SetComputeRootShaderResourceView(3,  bufNormal.gpuAddress());
-      cmd->SetComputeRootShaderResourceView(4,  (mode == FilterMode::Temporal) ? bufSpecAlbedo.gpuAddress() : dummyBuf.gpuAddress());
-      cmd->SetComputeRootShaderResourceView(5,  (mode == FilterMode::Temporal) ? bufRoughness.gpuAddress()  : dummyBuf.gpuAddress());
-      cmd->SetComputeRootShaderResourceView(6,  (mode == FilterMode::Temporal) ? bufMotion.gpuAddress()     : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(1,  io.color);
+      cmd->SetComputeRootShaderResourceView(2,  io.albedo);
+      cmd->SetComputeRootShaderResourceView(3,  io.normal);
+      cmd->SetComputeRootShaderResourceView(4,  (mode == FilterMode::Temporal) ? io.specAlbedo : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(5,  (mode == FilterMode::Temporal) ? io.roughness  : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(6,  (mode == FilterMode::Temporal) ? io.motion     : dummyBuf.gpuAddress());
       cmd->SetComputeRootShaderResourceView(7,  (mode == FilterMode::Temporal) ? bufDilatedMDS.gpuAddress() : dummyBuf.gpuAddress());
       cmd->SetComputeRootShaderResourceView(8,  (mode == FilterMode::Temporal) ? bufHistOutput.gpuAddress() : dummyBuf.gpuAddress());
       cmd->SetComputeRootShaderResourceView(9,  (mode == FilterMode::Temporal) ? bufHistHidden.gpuAddress() : dummyBuf.gpuAddress());
@@ -1073,12 +1078,12 @@ struct Denoiser::Impl {
         imgW, imgH, srcW, srcH, tileW, tileH, imgC,
         (mode == FilterMode::Temporal) ? 1u : 0u,
         dec0.featCPadded, 0u, 0u, frameAccumScale,
-        inputs.jitterX, inputs.jitterY, invScaleX, invScaleY
+        p.jitterX, p.jitterY, invScaleX, invScaleY
       };
       cmd->SetComputeRootSignature(rsPyramid.Get());
       cmd->SetPipelineState(psoPyrBuildAll.Get());
       cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
-      cmd->SetComputeRootShaderResourceView(1, bufColor.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(1, io.color);
       cmd->SetComputeRootShaderResourceView(2, (mode == FilterMode::Temporal) ? bufFe[0].gpuAddress() : dummyBuf.gpuAddress());
       cmd->SetComputeRootShaderResourceView(3, (mode == FilterMode::Temporal) ? bufWarpedPrev.gpuAddress() : dummyBuf.gpuAddress());
       cmd->SetComputeRootShaderResourceView(4, (mode == FilterMode::Temporal) ? bufWarpedHid.gpuAddress()  : dummyBuf.gpuAddress());
@@ -1110,7 +1115,8 @@ struct Denoiser::Impl {
       if (lvl > 0) {
         ctx.queueTransition(bufFilt[lvl], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       } else {
-        ctx.queueTransition(bufOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (io.transitionInternalIO)
+          ctx.queueTransition(bufOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (mode == FilterMode::Temporal)
           ctx.queueTransition(bufHistOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
@@ -1126,7 +1132,7 @@ struct Denoiser::Impl {
       cmd->SetComputeRootShaderResourceView(2, (lvl < 4) ? bufFilt[lvl + 1].gpuAddress() : dummyBuf.gpuAddress());
       cmd->SetComputeRootShaderResourceView(3, bufFe[lvl].gpuAddress());
       cmd->SetComputeRootUnorderedAccessView(4, (lvl > 0) ? bufFilt[lvl].gpuAddress() : dummyBuf.gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(5, (lvl == 0) ? bufOutput.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(5, (lvl == 0) ? io.output : dummyBuf.gpuAddress());
       cmd->SetComputeRootUnorderedAccessView(6, (lvl == 0 && mode == FilterMode::Temporal) ? bufHistOutput.gpuAddress() : dummyBuf.gpuAddress());
 
       uint32_t dispW = (lvl == 0) ? imgW : fw;
@@ -1136,19 +1142,134 @@ struct Denoiser::Impl {
     }
 
     cmd->EndEvent(); // OIDN3_KPU_Net_*
+
+    if (mode == FilterMode::Temporal) {
+      prevJitterX = p.jitterX;
+      prevJitterY = p.jitterY;
+      prevAutoExp = !hasFixedExp;
+      frameIndex++;
+    }
+  }
+
+  double execute(const FrameInputs& inputs, const ImageView& output) {
+    if (!inputs.color.valid() || !output.valid())
+      throw std::invalid_argument("color and output images are required");
+    if (inputs.color.channels != output.channels || inputs.color.channels < 1 || inputs.color.channels > 4)
+      throw std::invalid_argument("invalid or mismatched image channels");
+
+    const uint32_t srcW = static_cast<uint32_t>(inputs.color.width);
+    const uint32_t srcH = static_cast<uint32_t>(inputs.color.height);
+    const uint32_t imgW = static_cast<uint32_t>(output.width);
+    const uint32_t imgH = static_cast<uint32_t>(output.height);
+    const uint32_t imgC = static_cast<uint32_t>(output.channels);
+
+    ensureBuffers(imgW, imgH, srcW, srcH, imgC, /*allocHostIO=*/true);
+
+    if (inputs.resetHistory) resetHistory();
+
+    // Upload per-frame host inputs
+    const uint64_t srcPix = static_cast<uint64_t>(srcW) * srcH;
+    ctx.uploadBufferSync(bufColor, inputs.color.data, srcPix * imgC * sizeof(float));
+    if (inputs.albedo.valid())
+      ctx.uploadBufferSync(bufAlbedo, inputs.albedo.data, srcPix * 3 * sizeof(float));
+    if (inputs.normal.valid())
+      ctx.uploadBufferSync(bufNormal, inputs.normal.data, srcPix * 3 * sizeof(float));
+
+    if (mode == FilterMode::Temporal) {
+      if (!inputs.albedo.valid() || !inputs.specularAlbedo.valid() || !inputs.normal.valid() ||
+          !inputs.roughness.valid() || !inputs.depth.valid() || !inputs.motionBack.valid()) {
+        throw std::invalid_argument("Temporal mode requires diffuseAlbedo, specularAlbedo, normal, roughness, depth, and motionBack");
+      }
+      ctx.uploadBufferSync(bufSpecAlbedo, inputs.specularAlbedo.data, srcPix * 3 * sizeof(float));
+      ctx.uploadBufferSync(bufRoughness,  inputs.roughness.data,      srcPix * 1 * sizeof(float));
+      ctx.uploadBufferSync(bufDepth,      inputs.depth.data,          srcPix * 1 * sizeof(float));
+      ctx.uploadBufferSync(bufMotion,     inputs.motionBack.data,     srcPix * 3 * sizeof(float));
+    }
+
+    BoundIO io{};
+    io.color      = bufColor.gpuAddress();
+    io.albedo     = bufAlbedo.gpuAddress();
+    io.specAlbedo = bufSpecAlbedo.gpuAddress();
+    io.normal     = bufNormal.gpuAddress();
+    io.roughness  = bufRoughness.gpuAddress();
+    io.depth      = bufDepth.gpuAddress();
+    io.motion     = bufMotion.gpuAddress();
+    io.output     = bufOutput.gpuAddress();
+    io.hasAlbedo  = inputs.albedo.valid();
+    io.hasNormal  = inputs.normal.valid();
+    io.transitionInternalIO = true;
+
+    PipelineParams p{
+      srcW, srcH, imgW, imgH, imgC,
+      inputs.exposure, inputs.hwDepth, inputs.invertedDepth,
+      inputs.cameraNear, inputs.cameraFar, inputs.jitterX, inputs.jitterY,
+      inputs.motionScaleX, inputs.motionScaleY
+    };
+
+    ctx.beginCommands();
+    recordPipeline(io, p);
     double gpuMs = ctx.endCommandsAndWait();
 
     // Readback output image
     const uint64_t outBytes = static_cast<uint64_t>(imgW) * imgH * imgC * sizeof(float);
     ctx.readbackBufferSync(bufOutput, output.data, outBytes);
-
-    if (mode == FilterMode::Temporal) {
-      prevJitterX = inputs.jitterX;
-      prevJitterY = inputs.jitterY;
-      prevAutoExp = !hasFixedExp;
-      frameIndex++;
-    }
     return gpuMs;
+  }
+
+  void recordGpu(ID3D12GraphicsCommandList* extCmd, const GpuFrameInputs& gpu) {
+    if (!extCmd || !gpu.color || !gpu.output)
+      throw std::invalid_argument("recordGpu requires non-null cmdList, color, and output resources");
+    if (gpu.srcWidth <= 0 || gpu.srcHeight <= 0 || gpu.outWidth <= 0 || gpu.outHeight <= 0 ||
+        gpu.channels < 1 || gpu.channels > 4)
+      throw std::invalid_argument("recordGpu: invalid dimensions or channel count");
+    if (mode == FilterMode::Temporal &&
+        (!gpu.albedo || !gpu.specularAlbedo || !gpu.normal || !gpu.roughness || !gpu.depth || !gpu.motionBack)) {
+      throw std::invalid_argument("recordGpu(Temporal) requires albedo, specularAlbedo, normal, roughness, depth, and motionBack");
+    }
+
+    const uint32_t srcW = static_cast<uint32_t>(gpu.srcWidth);
+    const uint32_t srcH = static_cast<uint32_t>(gpu.srcHeight);
+    const uint32_t imgW = static_cast<uint32_t>(gpu.outWidth);
+    const uint32_t imgH = static_cast<uint32_t>(gpu.outHeight);
+    const uint32_t imgC = static_cast<uint32_t>(gpu.channels);
+
+    ensureBuffers(imgW, imgH, srcW, srcH, imgC, /*allocHostIO=*/false);
+    if (gpu.resetHistory) {
+      frameIndex = 0;
+      prevJitterX = 0.0f;
+      prevJitterY = 0.0f;
+      prevAutoExp = false;
+    }
+
+    BoundIO io{};
+    io.color      = gpu.color->GetGPUVirtualAddress();
+    io.albedo     = gpu.albedo ? gpu.albedo->GetGPUVirtualAddress() : dummyBuf.gpuAddress();
+    io.specAlbedo = gpu.specularAlbedo ? gpu.specularAlbedo->GetGPUVirtualAddress() : dummyBuf.gpuAddress();
+    io.normal     = gpu.normal ? gpu.normal->GetGPUVirtualAddress() : dummyBuf.gpuAddress();
+    io.roughness  = gpu.roughness ? gpu.roughness->GetGPUVirtualAddress() : dummyBuf.gpuAddress();
+    io.depth      = gpu.depth ? gpu.depth->GetGPUVirtualAddress() : dummyBuf.gpuAddress();
+    io.motion     = gpu.motionBack ? gpu.motionBack->GetGPUVirtualAddress() : dummyBuf.gpuAddress();
+    io.output     = gpu.output->GetGPUVirtualAddress();
+    io.hasAlbedo  = (gpu.albedo != nullptr);
+    io.hasNormal  = (gpu.normal != nullptr);
+    io.transitionInternalIO = false;
+
+    PipelineParams p{
+      srcW, srcH, imgW, imgH, imgC,
+      gpu.exposure, gpu.hwDepth, gpu.invertedDepth,
+      gpu.cameraNear, gpu.cameraFar, gpu.jitterX, gpu.jitterY,
+      gpu.motionScaleX, gpu.motionScaleY
+    };
+
+    struct ExternalCmdGuard {
+      Dx12Context& c;
+      explicit ExternalCmdGuard(Dx12Context& ctxIn, ID3D12GraphicsCommandList* cmd) : c(ctxIn) {
+        c.setExternalCommandList(cmd);
+      }
+      ~ExternalCmdGuard() { c.setExternalCommandList(nullptr); }
+    } guard(ctx, extCmd);
+
+    recordPipeline(io, p);
   }
 };
 
@@ -1165,6 +1286,10 @@ const DeviceInfo& Denoiser::getDeviceInfo() const {
 
 double Denoiser::execute(const FrameInputs& inputs, const ImageView& output) {
   return impl->execute(inputs, output);
+}
+
+void Denoiser::recordGpu(ID3D12GraphicsCommandList* cmdList, const GpuFrameInputs& inputs) {
+  impl->recordGpu(cmdList, inputs);
 }
 
 void Denoiser::resetHistory() {

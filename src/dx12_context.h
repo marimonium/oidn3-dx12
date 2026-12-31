@@ -40,7 +40,11 @@ public:
   DeviceInfo& mutableInfo() { return info_; }
 
   ID3D12Device* device() const { return device_.Get(); }
-  ID3D12GraphicsCommandList* cmdList() const { return cmdList_.Get(); }
+  ID3D12GraphicsCommandList* cmdList() const { return externalCmdList_ ? externalCmdList_ : cmdList_.Get(); }
+  void setExternalCommandList(ID3D12GraphicsCommandList* cmd) {
+    externalCmdList_ = cmd;
+    pendingBarriers_.clear();
+  }
 
   GpuBuffer createDefaultBuffer(uint64_t byteSize, bool allowUav = true,
                                 D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON);
@@ -94,6 +98,7 @@ private:
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<ID3D12CommandAllocator> cmdAlloc_;
   ComPtr<ID3D12GraphicsCommandList> cmdList_;
+  ID3D12GraphicsCommandList* externalCmdList_ = nullptr;
   ComPtr<ID3D12Fence> fence_;
   HANDLE fenceEvent_ = nullptr;
   uint64_t fenceValue_ = 0;

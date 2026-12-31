@@ -49,52 +49,70 @@ Dx12Context::~Dx12Context() {
 }
 
 void Dx12Context::init(const DeviceConfig& config) {
-  if (config.useWarp && !config.warpDllPath.empty()) {
-    // Preload redistributable WARP 1.0.23+ (supports SM 6.10 & LinearAlgebra Tier 1.0)
-    HMODULE h = LoadLibraryA(config.warpDllPath.c_str());
-    if (!h) {
-      // Also try relative to executable directory
-      char exePath[MAX_PATH]{};
-      if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) > 0) {
-        std::string dir(exePath);
-        auto slash = dir.find_last_of("\\/");
-        if (slash != std::string::npos) {
-          std::string full = dir.substr(0, slash + 1) + config.warpDllPath;
-          LoadLibraryA(full.c_str());
+  if (config.externalDevice && config.externalQueue) {
+    device_ = config.externalDevice;
+    queue_  = config.externalQueue;
+    ComPtr<IDXGIFactory4> factory;
+    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) {
+      ComPtr<IDXGIAdapter1> adapter;
+      LUID luid = device_->GetAdapterLuid();
+      if (SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)))) {
+        DXGI_ADAPTER_DESC1 desc{};
+        adapter->GetDesc1(&desc);
+        info_.adapterName = wideToUtf8(desc.Description);
+        info_.vendorId = desc.VendorId;
+        info_.deviceId = desc.DeviceId;
+        info_.isWarp = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+      }
+    }
+  } else {
+    if (config.useWarp && !config.warpDllPath.empty()) {
+      // Preload redistributable WARP 1.0.23+ (supports SM 6.10 & LinearAlgebra Tier 1.0)
+      HMODULE h = LoadLibraryA(config.warpDllPath.c_str());
+      if (!h) {
+        // Also try relative to executable directory
+        char exePath[MAX_PATH]{};
+        if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) > 0) {
+          std::string dir(exePath);
+          auto slash = dir.find_last_of("\\/");
+          if (slash != std::string::npos) {
+            std::string full = dir.substr(0, slash + 1) + config.warpDllPath;
+            LoadLibraryA(full.c_str());
+          }
         }
       }
     }
-  }
 
-  if (config.enableDebugLayer) {
-    ComPtr<ID3D12Debug> debug;
-    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
-      debug->EnableDebugLayer();
+    if (config.enableDebugLayer) {
+      ComPtr<ID3D12Debug> debug;
+      if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
+        debug->EnableDebugLayer();
+      }
     }
+
+    ComPtr<IDXGIFactory6> factory;
+    checkHr(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2 failed");
+
+    ComPtr<IDXGIAdapter1> adapter;
+    if (config.useWarp) {
+      checkHr(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "EnumWarpAdapter failed");
+      info_.isWarp = true;
+    } else {
+      checkHr(factory->EnumAdapterByGpuPreference(
+                  config.adapterIndex, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)),
+              "EnumAdapterByGpuPreference failed");
+      info_.isWarp = false;
+    }
+
+    DXGI_ADAPTER_DESC1 desc{};
+    adapter->GetDesc1(&desc);
+    info_.adapterName = wideToUtf8(desc.Description);
+    info_.vendorId = desc.VendorId;
+    info_.deviceId = desc.DeviceId;
+
+    checkHr(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device_)),
+            "D3D12CreateDevice failed");
   }
-
-  ComPtr<IDXGIFactory6> factory;
-  checkHr(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2 failed");
-
-  ComPtr<IDXGIAdapter1> adapter;
-  if (config.useWarp) {
-    checkHr(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "EnumWarpAdapter failed");
-    info_.isWarp = true;
-  } else {
-    checkHr(factory->EnumAdapterByGpuPreference(
-                config.adapterIndex, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)),
-            "EnumAdapterByGpuPreference failed");
-    info_.isWarp = false;
-  }
-
-  DXGI_ADAPTER_DESC1 desc{};
-  adapter->GetDesc1(&desc);
-  info_.adapterName = wideToUtf8(desc.Description);
-  info_.vendorId = desc.VendorId;
-  info_.deviceId = desc.DeviceId;
-
-  checkHr(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device_)),
-          "D3D12CreateDevice failed");
 
   D3D12_FEATURE_DATA_SHADER_MODEL sm{ D3D_SHADER_MODEL_6_10 };
   if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)))) {
@@ -189,9 +207,11 @@ void Dx12Context::init(const DeviceConfig& config) {
     info_.usingWaveScope = supportsWave32;
   }
 
-  D3D12_COMMAND_QUEUE_DESC qd{};
-  qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-  checkHr(device_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)), "CreateCommandQueue failed");
+  if (!queue_) {
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    checkHr(device_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)), "CreateCommandQueue failed");
+  }
   queue_->GetTimestampFrequency(&timestampFreq_);
 
   checkHr(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAlloc_)),
@@ -301,7 +321,7 @@ void Dx12Context::transition(GpuBuffer& buf, D3D12_RESOURCE_STATES newState) {
   b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
   b.Transition.StateBefore = buf.state;
   b.Transition.StateAfter = newState;
-  cmdList_->ResourceBarrier(1, &b);
+  cmdList()->ResourceBarrier(1, &b);
   buf.state = newState;
 }
 
@@ -319,7 +339,7 @@ void Dx12Context::queueTransition(GpuBuffer& buf, D3D12_RESOURCE_STATES newState
 
 void Dx12Context::flushBarriers() {
   if (pendingBarriers_.empty()) return;
-  cmdList_->ResourceBarrier(static_cast<UINT>(pendingBarriers_.size()), pendingBarriers_.data());
+  cmdList()->ResourceBarrier(static_cast<UINT>(pendingBarriers_.size()), pendingBarriers_.data());
   pendingBarriers_.clear();
 }
 
@@ -327,7 +347,7 @@ void Dx12Context::uavBarrier(const GpuBuffer* buf) {
   D3D12_RESOURCE_BARRIER b{};
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
   b.UAV.pResource = buf ? buf->resource.Get() : nullptr;
-  cmdList_->ResourceBarrier(1, &b);
+  cmdList()->ResourceBarrier(1, &b);
 }
 
 void Dx12Context::uploadBufferSync(GpuBuffer& dst, const void* data, uint64_t byteSize) {
@@ -552,12 +572,13 @@ void Dx12Context::beginCommands() {
 }
 
 void Dx12Context::beginPass(const char* name) {
+  auto* cmd = cmdList();
   // Emit D3D12/PIX/RGP ASCII event marker (visible in Radeon GPU Profiler & PIX)
-  if (cmdList_ && name) {
+  if (cmd && name) {
     // Metadata 1 = ANSI string marker for PIX/RGP
-    cmdList_->BeginEvent(1, name, static_cast<UINT>(std::strlen(name) + 1));
+    cmd->BeginEvent(1, name, static_cast<UINT>(std::strlen(name) + 1));
   }
-  if (profilingEnabled_ && queryHeap_ && nextQueryIdx_ + 2 <= kMaxTimestampQueries) {
+  if (!externalCmdList_ && profilingEnabled_ && queryHeap_ && nextQueryIdx_ + 2 <= kMaxTimestampQueries) {
     pendingPassNames_.emplace_back(name ? name : "");
     cmdList_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, nextQueryIdx_);
     nextQueryIdx_++;
@@ -565,15 +586,15 @@ void Dx12Context::beginPass(const char* name) {
 }
 
 void Dx12Context::endPass() {
-  if (profilingEnabled_ && queryHeap_ && !pendingPassNames_.empty() && nextQueryIdx_ <= kMaxTimestampQueries) {
+  if (!externalCmdList_ && profilingEnabled_ && queryHeap_ && !pendingPassNames_.empty() && nextQueryIdx_ <= kMaxTimestampQueries) {
     // Ensure only paired queries are written
     if ((nextQueryIdx_ & 1u) == 1u) {
       cmdList_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, nextQueryIdx_);
       nextQueryIdx_++;
     }
   }
-  if (cmdList_) {
-    cmdList_->EndEvent();
+  if (auto* cmd = cmdList()) {
+    cmd->EndEvent();
   }
 }
 

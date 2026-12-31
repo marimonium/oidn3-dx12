@@ -69,6 +69,8 @@ add_hlsl_shader(pyramid_build_spatial.dxil     shaders/input_pyramid.hlsl    cs_
 add_hlsl_shader(pyramid_build_temporal.dxil    shaders/input_pyramid.hlsl    cs_build_all    cs_6_6  "-DPYRAMID_TEMPORAL=1")
 add_hlsl_shader(output_filter_k5.dxil          shaders/output_filter.hlsl    main            cs_6_6  "-DOUTPUT_K=5")
 add_hlsl_shader(output_filter_k3.dxil          shaders/output_filter.hlsl    main            cs_6_6  "-DOUTPUT_K=3")
+add_hlsl_shader(sample_pathtrace_rayquery.dxil sample/shaders/pathtrace_rayquery.hlsl main   cs_6_6  "")
+add_hlsl_shader(sample_present_tonemap.dxil    sample/shaders/present_tonemap.hlsl    main   cs_6_6  "")
 
 add_custom_target(oidn3_dx12_shaders ALL DEPENDS ${ALL_SHADER_OUTPUTS})
 
@@ -121,4 +123,22 @@ add_custom_command(TARGET oidn3_dx12_cli POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WARP_DLL}" "$<TARGET_FILE_DIR:oidn3_dx12_cli>/WARP/"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${SHADER_OUT_DIR}" "$<TARGET_FILE_DIR:oidn3_dx12_cli>/shaders"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${SHADER_PDB_DIR}" "$<TARGET_FILE_DIR:oidn3_dx12_cli>/shader_pdbs"
+)
+
+# ---------------------------------------------------------------------------
+# Real-Time RayQuery Path Tracing + OIDN 3 Denoiser Sample
+# ---------------------------------------------------------------------------
+add_executable(oidn3_dx12_sample
+  sample/main.cpp
+  sample/raytrace_scene.cpp
+)
+target_include_directories(oidn3_dx12_sample PRIVATE "${AGILITY_DIR}/include")
+target_link_libraries(oidn3_dx12_sample PRIVATE oidn3_dx12 d3d12 dxgi user32)
+
+add_custom_command(TARGET oidn3_dx12_sample POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:oidn3_dx12_sample>/D3D12"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AGILITY_DIR}/bin/x64/D3D12Core.dll" "$<TARGET_FILE_DIR:oidn3_dx12_sample>/D3D12/"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AGILITY_DIR}/bin/x64/d3d12SDKLayers.dll" "$<TARGET_FILE_DIR:oidn3_dx12_sample>/D3D12/"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${SHADER_OUT_DIR}" "$<TARGET_FILE_DIR:oidn3_dx12_sample>/shaders"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${SHADER_PDB_DIR}" "$<TARGET_FILE_DIR:oidn3_dx12_sample>/shader_pdbs"
 )

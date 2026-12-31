@@ -7,6 +7,11 @@
 #include <string>
 #include <vector>
 
+struct ID3D12Device;
+struct ID3D12CommandQueue;
+struct ID3D12GraphicsCommandList;
+struct ID3D12Resource;
+
 namespace oidn3_dx12 {
 
 enum class BackendMode {
@@ -36,6 +41,11 @@ struct DeviceConfig {
   BackendMode backend = BackendMode::Auto;
   std::string shaderDir = "shaders";
   std::string warpDllPath = "WARP\\d3d10warp.dll";
+
+  // Optional external D3D12 device & direct queue for zero-copy GPU-resident execution (recordGpu).
+  // Both must be non-null to share an existing application device/queue.
+  ID3D12Device* externalDevice = nullptr;
+  ID3D12CommandQueue* externalQueue = nullptr;
 };
 
 struct DeviceInfo {
@@ -93,6 +103,39 @@ struct FrameInputs {
   bool resetHistory = false;
 };
 
+struct GpuFrameInputs {
+  // Non-owning D3D12 GPU buffers in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+  // Layout: interleaved float32 [H][W][C]
+  ID3D12Resource* color = nullptr;          // Required ([srcH][srcW][channels])
+  ID3D12Resource* albedo = nullptr;         // Spatial: albedo (3ch); Temporal: diffuseAlbedo (3ch)
+  ID3D12Resource* specularAlbedo = nullptr; // Temporal only (3ch)
+  ID3D12Resource* normal = nullptr;         // 3ch in [-1, 1]
+  ID3D12Resource* roughness = nullptr;      // Temporal only (1ch)
+  ID3D12Resource* depth = nullptr;          // Temporal only (1ch)
+  ID3D12Resource* motionBack = nullptr;     // Temporal only (3ch: mx, my, depthDelta)
+
+  // Output GPU buffer in D3D12_RESOURCE_STATE_UNORDERED_ACCESS ([outH][outW][channels] float32)
+  ID3D12Resource* output = nullptr;
+
+  int srcWidth = 0;
+  int srcHeight = 0;
+  int outWidth = 0;
+  int outHeight = 0;
+  int channels = 3;
+
+  // Per-frame parameters
+  std::optional<float> exposure;
+  bool hwDepth = false;
+  bool invertedDepth = false;
+  float cameraNear = 0.0f;
+  float cameraFar = 0.0f;
+  float jitterX = 0.0f;
+  float jitterY = 0.0f;
+  float motionScaleX = 1.0f;
+  float motionScaleY = 1.0f;
+  bool resetHistory = false;
+};
+
 struct ImageMetrics {
   double meanAbsError = 0.0; // Matches oiiotool --diff "Mean error"
   double maxAbsError = 0.0;
@@ -132,7 +175,12 @@ public:
   // Returns GPU execution time in milliseconds.
   double execute(const FrameInputs& inputs, const ImageView& output);
 
-  // Resets temporal recurrence state
+  // Zero-copy GPU-resident execution recorded directly onto an external open command list.
+  // Input buffers must be in NON_PIXEL_SHADER_RESOURCE; output must be in UNORDERED_ACCESS.
+  // Note: When resetHistory is requested or temporal resolution changes, call resetHistory() while GPU is idle.
+  void recordGpu(ID3D12GraphicsCommandList* cmdList, const GpuFrameInputs& inputs);
+
+  // Resets temporal recurrence state (and zeroes GPU history buffers if already allocated)
   void resetHistory();
 
   // Returns per-pass GPU timings from the last execute() when DeviceConfig::enableProfiling is true
