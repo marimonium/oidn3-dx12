@@ -31,15 +31,15 @@ OIDN 3 の全パイプライン（前処理・量子化 KPU-Net 推論・後処�
   - WARP 1.0.23 ソフトウェアラスタライザ: `MatrixScope::ThreadGroup` (`16×16×16`)
   - SM 6.10 未対応環境: SM 6.6 フォールバック
 
-| テストケース | バックエンド / 精度 | 最適化前 (1×1 RowMajor) | 最適化後 (4-Wave + ColMajor + DXIL特化 + LDS整列) | 倍率 | 品質 |
+| テストケース | バックエンド / 精度 | 初期実装 (1×1 RowMajor) | 最新最適化 (8W/4W + Load4/Store4 + LDS) | 倍率 | 品質 |
 |---|---|---|---|---|---|
-| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 31.95 ms | **7.42 ms** | **4.31×** (vs DP4A Fallback **9.1×**) | PSNR **43.19 dB** (`最適化前後ビット完全一致`) |
+| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 31.95 ms | **6.63 ms** | **4.82×** (vs DP4A **10.2×**, vs Scalar **20.7×**) | PSNR **43.19 dB** (`初期実装とビット完全一致`) |
 | **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32, FP8_E4M3FN)` | 33.54 ms | **10.60 ms** | **3.16×** | PSNR **39.37 dB** |
 | **Spatial 1024×1024** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | 136.96 ms (Scalar) | **67.64 ms** (`dot4add_i8packed`) | **2.02×** | スカラ Fallback と **ビット完全一致** |
-| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 76.52 ms | **18.46 ms** | **4.15×** (vs DP4A Fallback **7.55×**) | PSNR **44.68 dB** (`最適化前後ビット完全一致`) |
-| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32, FP8_E4M3FN)` | 78.21 ms | **18.42 ms** | **4.25×** | PSNR **39.58 dB** |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 76.52 ms | **12.32 ms** (min 12.21 ms) | **6.21×** (vs DP4A **11.3×**) | PSNR **44.68 dB** (`初期実装とビット完全一致`) |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32, FP8_E4M3FN)` | 78.21 ms | **12.46 ms** (min 12.30 ms) | **6.28×** | PSNR **39.58 dB** |
 | **Spatial 1920×1080** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | — | **139.44 ms** (`dot4add_i8packed`) | — | vs LinAlg **66.03 dB** |
-| **Temporal 2× (`640×360→1280×720`)** | `SM6.10 LinAlg (Wave32, INT8)` | 33.17 ms | **7.69–9.84 ms** | **3.4–4.3×** | `最適化前後ビット完全一致` |
+| **Temporal 2× (`640×360→1280×720`)** | `SM6.10 LinAlg (Wave32, INT8)` | 33.17 ms | **6.90 ms** (min 6.81 ms) | **4.81×** | `初期実装とビット完全一致` |
 | **Temporal 2× (`640×360→1280×720`)** | `SM6.10 LinAlg (Wave32, FP8_E4M3FN)` | 36.25 ms | **9.97 ms** | **3.64×** | vs INT8 **49.26 dB** |
 
 > ※ ノイズ入力の PSNR は約 19.6 dB。FP8 版は INT8 向けに QAT 学習された公式 `.tza` をロード時に E4M3FN へ PTQ 変換して推論しています。
@@ -58,7 +58,7 @@ cmake -B build -A x64
 cmake --build build --config Release
 ```
 
-ビルド時に DXC 1.10 (`third_party/dxc`) で全 14 シェーダ（SM 6.10 LinAlg & SM 6.6）がコンパイルされ、Agility SDK 1.621.0 (`D3D12Core.dll`) および WARP 1.0.23 (`d3d10warp.dll`) が実行ファイル横に自動配置されます。
+ビルド時に DXC 1.10 (`third_party/dxc`) で全 37 シェーダ（SM 6.10 LinAlg & SM 6.6）がコンパイルされ、DXIL は `shaders/`、PIX デバッグ用のシェーダ PDB (`-Zi -Qstrip_debug -Fd`) は `shader_pdbs/` に自動出力されます（Agility SDK 1.621.0 `D3D12Core.dll` および WARP 1.0.23 `d3d10warp.dll` も実行ファイル横に自動配置）。
 
 ## 実行例
 

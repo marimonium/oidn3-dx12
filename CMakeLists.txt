@@ -13,7 +13,9 @@ set(TINYEXR_DIR "${CMAKE_SOURCE_DIR}/third_party/oidn/external/tinyexr")
 # Shader compilation (DXC 1.10 -> SM 6.10 LinAlg & SM 6.6)
 # ---------------------------------------------------------------------------
 set(SHADER_OUT_DIR "${CMAKE_BINARY_DIR}/shaders")
+set(SHADER_PDB_DIR "${CMAKE_BINARY_DIR}/shader_pdbs")
 file(MAKE_DIRECTORY "${SHADER_OUT_DIR}")
+file(MAKE_DIRECTORY "${SHADER_PDB_DIR}")
 
 function(add_hlsl_shader OUT_NAME SRC_FILE ENTRY PROFILE EXTRA_FLAGS)
   set(OUT_PATH "${SHADER_OUT_DIR}/${OUT_NAME}")
@@ -21,7 +23,7 @@ function(add_hlsl_shader OUT_NAME SRC_FILE ENTRY PROFILE EXTRA_FLAGS)
   separate_arguments(EXTRA_LIST UNIX_COMMAND "${EXTRA_FLAGS}")
   add_custom_command(
     OUTPUT "${OUT_PATH}"
-    COMMAND "${DXC_EXE}" -T ${PROFILE} -E ${ENTRY} -I "${CMAKE_SOURCE_DIR}/shaders" -O3 ${EXTRA_LIST} -Fo "${OUT_PATH}" "${SRC_PATH}"
+    COMMAND "${DXC_EXE}" -T ${PROFILE} -E ${ENTRY} -I "${CMAKE_SOURCE_DIR}/shaders" -O3 -Zi -Qstrip_debug -Fd "${SHADER_PDB_DIR}/" ${EXTRA_LIST} -Fo "${OUT_PATH}" "${SRC_PATH}"
     DEPENDS "${SRC_PATH}" "${CMAKE_SOURCE_DIR}/shaders/common.hlsli"
     COMMENT "Compiling ${OUT_NAME} (${PROFILE})"
     VERBATIM
@@ -42,11 +44,15 @@ add_hlsl_shader(embed_linalg_fp8_spatial_wave.dxil  shaders/embed_linalg.hlsl   
 add_hlsl_shader(embed_linalg_fp8_temporal_wave.dxil shaders/embed_linalg.hlsl     main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DUSE_FP8 -DEMBED_TEMPORAL=1")
 add_hlsl_shader(embed_linalg_fp8_tg.dxil            shaders/embed_linalg.hlsl     main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_FP8")
 add_hlsl_shader(embed_fallback.dxil                 shaders/embed_fallback.hlsl   main            cs_6_6  "")
-add_hlsl_shader(conv3x3_linalg_wave.dxil            shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DCONV3X3_UPSRC=0")
-add_hlsl_shader(conv3x3_linalg_upsrc_wave.dxil      shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DCONV3X3_UPSRC=1")
+add_hlsl_shader(conv3x3_linalg_wave.dxil            shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DCONV3X3_UPSRC=0 -DCONV3X3_OC_TILE=128 -DCONV3X3_8WAVE")
+add_hlsl_shader(conv3x3_linalg_oc96_wave.dxil       shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DCONV3X3_UPSRC=0 -DCONV3X3_OC_TILE=96")
+add_hlsl_shader(conv3x3_linalg_upsrc_wave.dxil      shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DCONV3X3_UPSRC=1 -DCONV3X3_OC_TILE=128 -DCONV3X3_8WAVE")
+add_hlsl_shader(conv3x3_linalg_upsrc_oc96_wave.dxil shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DCONV3X3_UPSRC=1 -DCONV3X3_OC_TILE=96")
 add_hlsl_shader(conv3x3_linalg_tg.dxil              shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types")
-add_hlsl_shader(conv3x3_linalg_fp8_wave.dxil        shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DUSE_FP8 -DCONV3X3_UPSRC=0")
-add_hlsl_shader(conv3x3_linalg_fp8_upsrc_wave.dxil  shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DUSE_FP8 -DCONV3X3_UPSRC=1")
+add_hlsl_shader(conv3x3_linalg_fp8_wave.dxil        shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DUSE_FP8 -DCONV3X3_UPSRC=0 -DCONV3X3_OC_TILE=128 -DCONV3X3_8WAVE")
+add_hlsl_shader(conv3x3_linalg_fp8_oc96_wave.dxil   shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DUSE_FP8 -DCONV3X3_UPSRC=0 -DCONV3X3_OC_TILE=96")
+add_hlsl_shader(conv3x3_linalg_fp8_upsrc_wave.dxil  shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DUSE_FP8 -DCONV3X3_UPSRC=1 -DCONV3X3_OC_TILE=128 -DCONV3X3_8WAVE")
+add_hlsl_shader(conv3x3_linalg_fp8_upsrc_oc96_wave.dxil shaders/conv3x3_linalg.hlsl main          cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DUSE_FP8 -DCONV3X3_UPSRC=1 -DCONV3X3_OC_TILE=96")
 add_hlsl_shader(conv3x3_linalg_fp8_tg.dxil          shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_FP8")
 add_hlsl_shader(conv3x3_fallback.dxil               shaders/conv3x3_fallback.hlsl main            cs_6_6  "")
 add_hlsl_shader(conv1x1_linalg_m0_oc128_wave.dxil     shaders/conv1x1_linalg.hlsl main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DCONV1X1_MODE=0")
@@ -115,4 +121,5 @@ add_custom_command(TARGET oidn3_dx12_cli POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:oidn3_dx12_cli>/WARP"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WARP_DLL}" "$<TARGET_FILE_DIR:oidn3_dx12_cli>/WARP/"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${SHADER_OUT_DIR}" "$<TARGET_FILE_DIR:oidn3_dx12_cli>/shaders"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${SHADER_PDB_DIR}" "$<TARGET_FILE_DIR:oidn3_dx12_cli>/shader_pdbs"
 )

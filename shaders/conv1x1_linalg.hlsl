@@ -41,15 +41,29 @@ RWByteAddressBuffer     OutDst   : register(u0);
 #if defined(USE_WAVE_SCOPE)
 
 #if defined(TILE_OC_256)
+  // 8 waves [256]: 32 pixels x 256 OC (each wave 32px x 32oc = 4 accumulators = 32 VGPRs)
+  #define C1X1_WAVES   8u
+  #define C1X1_THREADS 256
+  #define C1X1_K_TILES 2u
 groupshared uint gsA[32 * 4]; // 32 pixels x 16 bytes = 128 uints (512 bytes)
+#elif CONV1X1_MODE == 1
+  // 8 waves [256]: 64 pixels x 128 OC (2 px-halves x 4 oc-quarters, each wave 32px x 32oc = 32 VGPRs)
+  #define C1X1_WAVES   8u
+  #define C1X1_THREADS 256
+  #define C1X1_K_TILES 2u
+groupshared uint gsA[64 * 4]; // 64 pixels x 16 bytes = 256 uints (1024 bytes)
 #else
+  // 4 waves [128]: 64 pixels x 128 OC (used by fe_conv mode 2 & fallback oc128)
+  #define C1X1_WAVES   4u
+  #define C1X1_THREADS 128
+  #define C1X1_K_TILES 4u
 groupshared uint gsA[64 * 4]; // 64 pixels x 16 bytes = 256 uints (1024 bytes)
 #endif
 
 #if defined(USE_FP8)
-groupshared float gsC[4 * 256]; // 4 waves x 16x16 F32
+groupshared float gsC[C1X1_WAVES * 256];
 #else
-groupshared int   gsC[4 * 256]; // 4 waves x 16x16 I32
+groupshared int   gsC[C1X1_WAVES * 256];
 #endif
 
 #if CONV1X1_MODE == 2
@@ -170,7 +184,7 @@ void emitTile16x16(uint pTile, uint oc0, uint totalPixels, uint cIdxBase, uint l
 }
 
 [WaveSize(32)]
-[numthreads(128, 1, 1)]
+[numthreads(C1X1_THREADS, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     uint totalPixels = H * W;
     uint waveId = gidx >> 5;
@@ -194,7 +208,17 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     uint p0      = pGroup;
     uint aOff0   = 0u;
     uint aOff1   = 256u;
-    uint ocBase  = ocGroup + waveId * 64u;
+    uint ocBase  = ocGroup + waveId * (C1X1_K_TILES * 16u);
+#elif CONV1X1_MODE == 1
+    uint pGroup  = gid.x * 64u;
+    uint ocGroup = gid.y * 128u;
+    if (pGroup >= totalPixels || ocGroup >= OCPadded) return;
+    uint pHalf   = waveId >> 2;
+    uint ocQtr   = waveId & 3u;
+    uint p0      = pGroup + pHalf * 32u;
+    uint aOff0   = pHalf * 512u;
+    uint aOff1   = aOff0 + 256u;
+    uint ocBase  = ocGroup + ocQtr * 32u;
 #else
     uint pGroup  = gid.x * 64u;
     uint ocGroup = gid.y * 128u;
@@ -208,16 +232,16 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 #endif
 
 #if defined(USE_FP8)
-    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc0[4];
-    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc1[4];
-    [unroll] for (uint k = 0u; k < 4u; ++k) {
+    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc0[C1X1_K_TILES];
+    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc1[C1X1_K_TILES];
+    [unroll] for (uint k = 0u; k < C1X1_K_TILES; ++k) {
         acc0[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0.0f);
         acc1[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0.0f);
     }
 #else
-    Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc0[4];
-    Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc1[4];
-    [unroll] for (uint k = 0u; k < 4u; ++k) {
+    Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc0[C1X1_K_TILES];
+    Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc1[C1X1_K_TILES];
+    [unroll] for (uint k = 0u; k < C1X1_K_TILES; ++k) {
         acc0[k] = Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0);
         acc1[k] = Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0);
     }
@@ -225,28 +249,40 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 
     for (uint ic0 = 0u; ic0 < IC; ic0 += 16u) {
 #if CONV1X1_MODE == 2
-        for (uint i = gidx; i < 256u; i += 128u) {
-            uint p  = i >> 2;
-            uint dw = i & 3u;
-            uint ry = p >> 4;
-            uint rx = p & 15u;
+        // 64 pixels (4x16) x 16 bytes -> threads 0..63 each load 1 full pixel (16B) via Load4!
+        if (gidx < 64u) {
+            uint ry = gidx >> 4;
+            uint rx = gidx & 15u;
             uint iy = y0 + ry;
             uint ix = x0 + rx;
-            gsA[i] = (iy < H && ix < W) ? InSrc.Load((iy * W + ix) * IC + ic0 + dw * 4u) : 0u;
+            uint4 v4 = (iy < H && ix < W) ? InSrc.Load4((iy * W + ix) * IC + ic0) : uint4(0u, 0u, 0u, 0u);
+            uint aIdx = gidx * 4u;
+            gsA[aIdx + 0u] = v4.x;
+            gsA[aIdx + 1u] = v4.y;
+            gsA[aIdx + 2u] = v4.z;
+            gsA[aIdx + 3u] = v4.w;
         }
 #elif defined(TILE_OC_256)
-        {
-            uint p  = gidx >> 2;
-            uint dw = gidx & 3u;
-            uint pIdx = pGroup + p;
-            gsA[gidx] = (pIdx < totalPixels) ? InSrc.Load(pIdx * IC + ic0 + dw * 4u) : 0u;
+        // 32 pixels x 16 bytes -> threads 0..31 each load 1 full pixel (16B) via Load4!
+        if (gidx < 32u) {
+            uint pIdx = pGroup + gidx;
+            uint4 v4 = (pIdx < totalPixels) ? InSrc.Load4(pIdx * IC + ic0) : uint4(0u, 0u, 0u, 0u);
+            uint aIdx = gidx * 4u;
+            gsA[aIdx + 0u] = v4.x;
+            gsA[aIdx + 1u] = v4.y;
+            gsA[aIdx + 2u] = v4.z;
+            gsA[aIdx + 3u] = v4.w;
         }
 #else
-        for (uint i = gidx; i < 256u; i += 128u) {
-            uint p  = i >> 2;
-            uint dw = i & 3u;
-            uint pIdx = pGroup + p;
-            gsA[i] = (pIdx < totalPixels) ? InSrc.Load(pIdx * IC + ic0 + dw * 4u) : 0u;
+        // 64 pixels x 16 bytes -> threads 0..63 each load 1 full pixel (16B) via Load4!
+        if (gidx < 64u) {
+            uint pIdx = pGroup + gidx;
+            uint4 v4 = (pIdx < totalPixels) ? InSrc.Load4(pIdx * IC + ic0) : uint4(0u, 0u, 0u, 0u);
+            uint aIdx = gidx * 4u;
+            gsA[aIdx + 0u] = v4.x;
+            gsA[aIdx + 1u] = v4.y;
+            gsA[aIdx + 2u] = v4.z;
+            gsA[aIdx + 3u] = v4.w;
         }
 #endif
         GroupMemoryBarrierWithGroupSync();
@@ -263,7 +299,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             gsA, aOff1, 16u, MatrixLayout::RowMajor);
 #endif
         [unroll]
-        for (uint k = 0u; k < 4u; ++k) {
+        for (uint k = 0u; k < C1X1_K_TILES; ++k) {
             uint ocSafe = min(ocBase + k * 16u, OCPadded - 16u);
 #if defined(USE_FP8)
             auto matB = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::B, MatrixScope::Wave>::Load<16>(
@@ -362,7 +398,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 #else
     uint dw = lane & 3u;
     [unroll]
-    for (uint k = 0u; k < 4u; ++k) {
+    for (uint k = 0u; k < C1X1_K_TILES; ++k) {
         uint oc0 = ocBase + k * 16u;
         uint oBase = min(oc0, OCPadded - 16u) + dw * 4u;
         float4 sc = float4(ScaleBuf[oBase + 0u], ScaleBuf[oBase + 1u], ScaleBuf[oBase + 2u], ScaleBuf[oBase + 3u]);

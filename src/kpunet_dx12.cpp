@@ -110,7 +110,9 @@ struct Denoiser::Impl {
   ComPtr<ID3D12PipelineState> psoDisocc;
   ComPtr<ID3D12PipelineState> psoEmbed;
   ComPtr<ID3D12PipelineState> psoConv3x3;
+  ComPtr<ID3D12PipelineState> psoConv3x3Oc96;
   ComPtr<ID3D12PipelineState> psoConv3x3UpSrc;
+  ComPtr<ID3D12PipelineState> psoConv3x3UpSrcOc96;
   ComPtr<ID3D12PipelineState> psoConv1x1;
   ComPtr<ID3D12PipelineState> psoConv1x1M0Oc256;
   ComPtr<ID3D12PipelineState> psoConv1x1M1Oc128;
@@ -293,8 +295,12 @@ struct Denoiser::Impl {
           rsEmbed.Get(), dir + "embed_linalg" + precTag + modeTag + "_wave.dxil");
       psoConv3x3 = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg" + precTag + "_wave.dxil");
+      psoConv3x3Oc96 = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + "conv3x3_linalg" + precTag + "_oc96_wave.dxil");
       psoConv3x3UpSrc = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg" + precTag + "_upsrc_wave.dxil");
+      psoConv3x3UpSrcOc96 = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + "conv3x3_linalg" + precTag + "_upsrc_oc96_wave.dxil");
       psoConv1x1 = ctx.createComputePsoFromFile(
           rsConv1x1.Get(), dir + "conv1x1_linalg" + precTag + "_m0_oc128_wave.dxil");
       psoConv1x1M0Oc256 = ctx.createComputePsoFromFile(
@@ -458,9 +464,13 @@ struct Denoiser::Impl {
     ctx.transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     Conv3x3CB cb{ H, W, w.IC, w.OC, upSrc ? 1u : 0u, upH, upW, 0u };
+    const bool useOc96 = ctx.info().usingLinAlg && ctx.info().usingWaveScope && (w.OC % 96u == 0u);
     cmd->SetComputeRootSignature(rsConv3x3.Get());
-    ID3D12PipelineState* conv3x3Pso =
-        (upSrc && psoConv3x3UpSrc) ? psoConv3x3UpSrc.Get() : psoConv3x3.Get();
+    ID3D12PipelineState* conv3x3Pso = psoConv3x3.Get();
+    if (ctx.info().usingLinAlg && ctx.info().usingWaveScope) {
+      if (upSrc) conv3x3Pso = useOc96 ? psoConv3x3UpSrcOc96.Get() : psoConv3x3UpSrc.Get();
+      else       conv3x3Pso = useOc96 ? psoConv3x3Oc96.Get()      : psoConv3x3.Get();
+    }
     cmd->SetPipelineState(conv3x3Pso);
     cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
     cmd->SetComputeRootShaderResourceView(1, src.gpuAddress());
@@ -472,7 +482,8 @@ struct Denoiser::Impl {
 
     if (ctx.info().usingLinAlg) {
       if (ctx.info().usingWaveScope) {
-        cmd->Dispatch(ceilDiv(W, 16u), ceilDiv(H, 4u), ceilDiv(w.OC, 128u));
+        const uint32_t ocTile = useOc96 ? 96u : 128u;
+        cmd->Dispatch(ceilDiv(W, 16u), ceilDiv(H, 4u), ceilDiv(w.OC, ocTile));
       } else {
         cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OC, 16u), 1);
       }
