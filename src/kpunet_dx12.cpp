@@ -14,6 +14,33 @@ namespace oidn3_dx12 {
 
 namespace {
 
+inline float halfBitsToFloat(uint16_t h) {
+  uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+  uint32_t e = (h >> 10) & 0x1Fu;
+  uint32_t m = h & 0x03FFu;
+  uint32_t fBits = 0u;
+  if (e == 0u) {
+    if (m != 0u) {
+      e = 127u - 14u;
+      while ((m & 0x0400u) == 0u) {
+        m <<= 1;
+        --e;
+      }
+      m &= 0x03FFu;
+      fBits = s | (e << 23) | (m << 13);
+    } else {
+      fBits = s;
+    }
+  } else if (e == 31u) {
+    fBits = s | 0x7F800000u | (m << 13);
+  } else {
+    fBits = s | ((e + (127u - 15u)) << 23) | (m << 13);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &fBits, sizeof(out));
+  return out;
+}
+
 inline uint32_t roundUp(uint32_t v, uint32_t align) {
   return ((v + align - 1u) / align) * align;
 }
@@ -368,8 +395,9 @@ struct Denoiser::Impl {
       psoConv1x1FusedDec256 = ctx.createComputePsoFromFile(
           rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec_mc256_wave.dxil");
     } else {
+      const std::string modeTag = (mode == FilterMode::Temporal) ? "_temporal" : "_spatial";
       psoEmbed = ctx.createComputePsoFromFile(
-          rsEmbed.Get(), dir + (useLinAlg ? ("embed" + laSuffix) : "embed_fallback.dxil"));
+          rsEmbed.Get(), dir + (useLinAlg ? ("embed" + laSuffix) : ("embed_fallback" + modeTag + ".dxil")));
       psoConv3x3 = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + (useLinAlg ? ("conv3x3" + laSuffix) : "conv3x3_fallback.dxil"));
       psoConv1x1 = ctx.createComputePsoFromFile(
@@ -437,8 +465,21 @@ struct Denoiser::Impl {
       }
     }
     if (!useThreadEmbed) {
-      embedWeightA = uploadAndConvertWeight(wAPack.data(), embedInCPadded, 64u, 2u, 1u);
-      embedWeightB = uploadAndConvertWeight(wBPack.data(), 64u, 32u, 2u, 1u);
+      if (!useLinAlg) {
+        // Pre-unpack F16 embed weights to F32 for SM 6.6 fallback so wave-uniform
+        // ByteAddressBuffer.Load4 hits scalar L0/constant cache directly into SGPRs.
+        std::vector<float> wAF32(wAPack.size());
+        for (size_t i = 0; i < wAPack.size(); ++i) wAF32[i] = halfBitsToFloat(wAPack[i]);
+        std::vector<float> wBF32(wBPack.size());
+        for (size_t i = 0; i < wBPack.size(); ++i) wBF32[i] = halfBitsToFloat(wBPack[i]);
+        embedWeightA = ctx.createDefaultBuffer(wAF32.size() * sizeof(float), false);
+        embedWeightB = ctx.createDefaultBuffer(wBF32.size() * sizeof(float), false);
+        ctx.uploadBufferSync(embedWeightA, wAF32.data(), wAF32.size() * sizeof(float));
+        ctx.uploadBufferSync(embedWeightB, wBF32.data(), wBF32.size() * sizeof(float));
+      } else {
+        embedWeightA = uploadAndConvertWeight(wAPack.data(), embedInCPadded, 64u, 2u, 1u);
+        embedWeightB = uploadAndConvertWeight(wBPack.data(), 64u, 32u, 2u, 1u);
+      }
     }
     embedBiasA   = ctx.createDefaultBuffer(bA.bytes.size(), false);
     embedBiasB   = ctx.createDefaultBuffer(bB.bytes.size(), false);
@@ -1042,12 +1083,10 @@ struct Denoiser::Impl {
 
       uint32_t halfW = tileW >> 1;
       uint32_t halfH = tileH >> 1;
-      if (useThreadEmbed) {
+      if (useThreadEmbed || !ctx.info().usingLinAlg) {
         cmd->Dispatch(ceilDiv(halfW, 32u), halfH, 1);
-      } else if (ctx.info().usingLinAlg) {
-        cmd->Dispatch(ceilDiv(halfW, 4u), halfH, 1);
       } else {
-        cmd->Dispatch(ceilDiv(halfW, 8u), ceilDiv(halfH, 8u), 1);
+        cmd->Dispatch(ceilDiv(halfW, 4u), halfH, 1);
       }
       ctx.endPass();
     }
