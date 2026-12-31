@@ -117,8 +117,11 @@ struct Denoiser::Impl {
   ComPtr<ID3D12PipelineState> psoDisocc;
   ComPtr<ID3D12PipelineState> psoEmbed;
   ComPtr<ID3D12PipelineState> psoConv3x3;
+  ComPtr<ID3D12PipelineState> psoConv3x3Ic32Oc128;
+  ComPtr<ID3D12PipelineState> psoConv3x3Ic128Oc128;
   ComPtr<ID3D12PipelineState> psoConv3x3Oc96;
   ComPtr<ID3D12PipelineState> psoConv3x3UpSrc;
+  ComPtr<ID3D12PipelineState> psoConv3x3UpSrcIc128Oc128;
   ComPtr<ID3D12PipelineState> psoConv3x3UpSrcOc96;
   ComPtr<ID3D12PipelineState> psoConv1x1;
   ComPtr<ID3D12PipelineState> psoConv1x1M0Oc256;
@@ -334,10 +337,16 @@ struct Denoiser::Impl {
           rsEmbed.Get(), dir + "embed_linalg" + modeTag + "_wave.dxil");
       psoConv3x3 = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg_wave.dxil");
+      psoConv3x3Ic32Oc128 = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + "conv3x3_linalg_ic32_oc128_wave.dxil");
+      psoConv3x3Ic128Oc128 = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + "conv3x3_linalg_ic128_oc128_wave.dxil");
       psoConv3x3Oc96 = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg_oc96_wave.dxil");
       psoConv3x3UpSrc = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_wave.dxil");
+      psoConv3x3UpSrcIc128Oc128 = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_ic128_oc128_wave.dxil");
       psoConv3x3UpSrcOc96 = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_oc96_wave.dxil");
       psoConv1x1 = ctx.createComputePsoFromFile(
@@ -593,8 +602,16 @@ struct Denoiser::Impl {
     cmd->SetComputeRootSignature(rsConv3x3.Get());
     ID3D12PipelineState* conv3x3Pso = psoConv3x3.Get();
     if (ctx.info().usingLinAlg && ctx.info().usingWaveScope) {
-      if (upSrc) conv3x3Pso = useOc96 ? psoConv3x3UpSrcOc96.Get() : psoConv3x3UpSrc.Get();
-      else       conv3x3Pso = useOc96 ? psoConv3x3Oc96.Get()      : psoConv3x3.Get();
+      if (upSrc) {
+        if (useOc96)                              conv3x3Pso = psoConv3x3UpSrcOc96.Get();
+        else if (w.IC == 128u && w.OC == 128u)    conv3x3Pso = psoConv3x3UpSrcIc128Oc128.Get();
+        else                                      conv3x3Pso = psoConv3x3UpSrc.Get();
+      } else {
+        if (useOc96)                              conv3x3Pso = psoConv3x3Oc96.Get();
+        else if (w.IC == 32u && w.OC == 128u)     conv3x3Pso = psoConv3x3Ic32Oc128.Get();
+        else if (w.IC == 128u && w.OC == 128u)    conv3x3Pso = psoConv3x3Ic128Oc128.Get();
+        else                                      conv3x3Pso = psoConv3x3.Get();
+      }
     }
     cmd->SetPipelineState(conv3x3Pso);
     cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
