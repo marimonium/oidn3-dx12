@@ -1,117 +1,137 @@
 # OIDN 3 DirectX 12 LinearAlgebra Port (`oidn3_dx12`)
 
-Intel® Open Image Denoise 3 ([`RenderKit/oidn` `oidn3` branch](https://github.com/RenderKit/oidn/tree/oidn3)) の **Kernel-Predicting U-Net (KPU-Net)** を、**DirectX 12 Agility SDK 1.621.0 / Shader Model 6.10 `dx::linalg::Matrix`** を用いてスタンドアロン C++20 ライブラリ＋CLI ツールとして移植した実装です。
+**English** | [日本語](README.ja.md)
 
-標準 DirectX 12 (SM 6.10 LinearAlgebra) のみで構築されており、**AMD (RDNA 4) / NVIDIA / Intel の SM 6.10 対応 GPU、WARP 1.0.23 ソフトウェアアダプタ、さらに SM 6.6 DP4A フォールバック** まで単一コードベースで動作します。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## アーキテクチャ概要
+A standalone C++20 DirectX 12 port of the **Intel® Open Image Denoise 3** ([`RenderKit/oidn` `oidn3` branch](https://github.com/RenderKit/oidn/tree/oidn3)) **Kernel-Predicting U-Net (KPU-Net)** denoiser using **DirectX 12 Agility SDK 1.621.0 / Shader Model 6.10 `dx::linalg::Matrix`**, bundled with a **real-time DXR 1.1 `RayQuery` path-tracing sample** (`sample/`).
 
-OIDN 3 の全パイプライン（前処理・量子化 KPU-Net 推論・マルチスケール後処理・EXR/PFM 入出力・PIX/RGP プロファイリング・CPU 参照比較検証）を実装しています。
+Built purely on standard DirectX 12 (SM 6.10 LinearAlgebra), the same codebase runs across **AMD (RDNA 4), NVIDIA, and Intel GPUs**, **Microsoft WARP 1.0.23**, and **SM 6.6 DP4A fallback** hardware.
 
-1. **TZA v3 重みローダー (`src/tza_loader.cpp`) & GPU 行列レイアウト変換 (`src/kpunet_dx12.cpp`, `src/dx12_context.cpp`)**
-   - OIDN 3 公式 `.tza` v3 バイナリ（`rtvsd_col_alb_nrm_i8.tza` 空間 K=5 / `rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza` 時空間+超解像 K=3）を直接読み込み。
-   - `InputEmbed` の FP16 重みは `ConvertLinearAlgebraMatrix` で **`MatrixLayout::MulOptimal`**（Cooperative Vector / Thread スコープ用）または `ColumnMajor`（Wave スコープ用）へ GPU 変換。
-   - INT8 畳み込み重みは **`[IC/16][tap][OC][16]` K-Sliced ColumnMajor**（`stride = 16B`）へパッキングし、16×16 WMMA の B 行列ロードを連続 2 キャッシュライン（L0 常駐）へ集約。
-2. **前処理**
-   - **Autoexposure** (`shaders/autoexposure.hlsl`): 16×16 ビン輝度平均・log2 幾何平均・時空間平滑化。
-   - **Disocclusion** (`shaders/disocclusion.hlsl`): Temporal モード用 3×3 最小深度膨張・深度勾配・Bilinear Disocclusion マスク。
-   - **InputEmbed** (`shaders/embed_linalg.hlsl` / `shaders/embed_fallback.hlsl`):
-     - PU 伝達関数、AOV サニタイズ、16-tap Catmull-Rom 履歴ワープ（ネイティブ `vector<float16_t, 4>` 8 B/px 履歴／ワープバッファ）、FP16 1×1 `conv_a`→ReLU→`conv_b`→LSQ UINT8 量子化→2×2 Pixel-Unshuffle。
-     - **SM 6.10 `MatrixScope::Thread + MatrixLayout::MulOptimal` (`F16×F16→F16`)** に対応（デフォルト有効、`--no-thread-mulopt-f16` で bit-exact な F32 累積 Wave32 パスへ切替可能）。4 Wave `[128]`・1 thread = 1 pixel・全 32 レーン稼働・アクティベーション LDS 0 B。
-3. **KPU-Net 特徴抽出器 (`UNetFE`)**
-   - **`shaders/conv3x3_linalg.hlsl`**:
-     - `Matrix<U8, 16, 16>` × `Matrix<I8, 16, 16>` → `Matrix<I32, 16, 16>` による 3×3 畳み込み + オプション `UpsampleAdd` + scale/bias + 量子化。
-     - Wave32 パスでは **`8×16 px` 大タイル（`10×18` ハロー 1.41× 重複）・12-Wave (`OC=96`) / 16-Wave (`OC=128`)・K=32 (360 スレッド) ハローロード・スライディングウィンドウ `matA` 再利用** に加え、主要 3 形状（`ic32_oc128` / `ic128_oc128` / `upsrc_ic128_oc128`）を **コンパイル時 `IC`/`OC` 静的定数化** し、`OC=128` エピローグを **2-barrier `gsC` ステージング＋全 512 スレッド `Store4`** で高効率実行。
-   - **`shaders/conv1x1_fused_linalg.hlsl` / `shaders/conv1x1_fused_dec0_thread.hlsl` / `shaders/conv1x1_linalg.hlsl`**:
-     - Wave32 パスでは `expd_conv` + `proj_conv` (+ 残差) + `maxpool2x2` / `fe_conv` (+ E3M4 + 2×2 Pixel-Shuffle) を LDS 経由で 1 シェーダへ融合し、中間テンソルの VRAM 往復を排除。
-     - **2 バッファ LDS 構成（`gsMid` + `gsC` のみ）** により全融合シェーダの LDS を **`16.5 KB` (`MC=256`, 7 WGs/WGP)** / **`10.5 KB` (`MC=192`)** まで削減し、Encoder は VGPR 残差キャッシュ（Stage 2 の `InSrc` 再読込ゼロ）、Decoder は L2 ホット `InSrc` 読込のハイブリッド戦略を採用。
-     - さらに **`--thread-mulopt-i8`（オプトイン）** により `dec0.fused_expd_fe` 向け `MatrixScope::Thread + MulOptimal (U8×I8→I32)` パス（`conv1x1_fused_dec0_thread.hlsl`）を起動時切替可能（WARP 1.0.23 で bit-exact 検証済み。現行 AMD ドライバの PSO 生成不具合回避のためデフォルト無効）。
-   - **フォールバック (`shaders/conv3x3_fallback.hlsl` / `shaders/conv1x1_fallback.hlsl`)**:
-     - SM 6.10 未対応 GPU 向けにハードウェア DP4A (`dot4add_i8packed`) を用いた SM 6.6 パスを併設（`--backend auto|linalg|fallback`）。
-4. **マルチスケール後処理 & バリア最適化**
-   - **InputPyramid** (`shaders/input_pyramid.hlsl`): Spatial / Temporal 専用 DXIL（`pyramid_build_spatial.dxil` / `pyramid_build_temporal.dxil`）に分離し、**`[numthreads(16, 16, 1)]` 単一ディスパッチ**で L0〜L4 の全 5 レベルをパック FP16×4（`uint2`, 8 B/px）で一括生成。Temporal 版は 3×3 リサンプル用の `InColor` を LDS (`gsSrc`) へ協調ロードしてグローバル読込を約 9 分の 1 に削減。
-   - **OutputFilter** (`shaders/output_filter.hlsl`): `OUTPUT_K=5` (Spatial) / `OUTPUT_K=3` (Temporal) に特殊化、`16×16` WG＋`gsFine`/`gsCoarse` LDS＋インプレース Softmax＋K=3 時の未使用 `fw1` ロード撤廃＋パック FP16×4 履歴書出。
-   - **バリアバッチング (`Dx12Context::queueTransition` / `flushBarriers`)**: 冗長な UAV バリアを撤去し、リソース遷移を一括発行（D3D12 Debug Layer 警告 0 件）。
-5. **プロファイリング & 検証**
-   - 全パスに D3D12 `BeginEvent`/`EndEvent`（PIX / RGP 対応）および `D3D12_QUERY_TYPE_TIMESTAMP`（`--profile`）を実装。
-   - プログラムからの PIX GPU キャプチャ（`--pix-capture out.wpix`）、ビルド時のシェーダ PDB 自動出力（`shader_pdbs/`）、OpenEXR/PFM 入出力、CPU 参照実装比較（`--verify-cpu`）、任意画像比較（`--compare`）。
+![Real-Time DXR 1.1 RayQuery Path Tracing (Left: 1 spp Noisy) vs OIDN 3 SM 6.10 Temporal 1.5x Denoised 1080p at 86 FPS (Right)](docs/sample_preview.jpg)
+*Real-time interactive sample on AMD Radeon RX 9060 XT (`1280×720 → 1920×1080` Temporal 1.5×, 1 spp DXR 1.1 RayQuery + Bounded VNDF Smith–GGX + HDR IBL MIS + Zero-Copy GPU OIDN 3: **86 FPS** in-window / **104 FPS** headless).*
 
-## 実測ベンチマーク (AMD Radeon RX 9060 XT / Agility SDK 1.621.0 / DXC 1.10.2611.19)
+---
 
-- **自動バックエンド / スコープ選択**:
-  - 実機 GPU (AMD RDNA 4 RX 9060 XT): `MatrixScope::Wave` (`WaveSize(32)`, `16×16×16` `U8×I8→I32`) ＋ `InputEmbed` `MatrixScope::Thread + MulOptimal` (`F16×F16→F16`)
-  - WARP 1.0.23 ソフトウェアアダプタ: `MatrixScope::ThreadGroup` (`16×16×16`) / `--thread-mulopt-i8` 検証対応
-  - SM 6.10 未対応環境: SM 6.6 DP4A フォールバック
+## Real-Time RayQuery Path-Tracing Sample (`sample/`)
 
-| テストケース | バックエンド | 初期実装 (1×1 RowMajor) | 最新最適化 | 倍率 | 品質 |
+The included [`sample/`](sample/README.md) application (`oidn3_dx12_sample`) demonstrates end-to-end real-time path tracing and zero-copy GPU denoising on a single shared `ID3D12Device` / `ID3D12CommandQueue` / `ID3D12GraphicsCommandList`:
+
+- **1-Dispatch DXR 1.1 `RayQuery` Path Tracer** (`sample/shaders/pathtrace_rayquery.hlsl`):
+  - Outputs HDR noisy lighting + full OIDN 3 G-Buffer (`Color`, `Albedo`, `SpecAlbedo`, `Normal`, `Roughness`, `Depth`, and 2.5D backward `Motion` vectors) in **one compute dispatch**.
+  - **Bounded VNDF Sampling for the Smith–GGX BRDF** (Eto & Tokuyoshi, SIGGRAPH Asia 2023) with height-correlated Smith G2 and one-sample diffuse/specular mixture MIS.
+  - **Equirectangular HDR IBL Importance Sampling** (2D Marginal + Conditional CDF with `sin(θ)` solid-angle Jacobian + Power-Heuristic MIS). Includes a built-in procedural HDR sky/sun/studio IBL and supports custom `.exr` HDRIs via `--ibl <env.exr>`.
+  - Configurable sample count via `--spp <N>` and live `+` / `-` hotkeys (`1..64` spp).
+- **Zero-Copy GPU-Resident OIDN 3 (`Denoiser::recordGpu`)**:
+  - Records the entire OIDN 3 inference graph directly onto the sample's command list with zero CPU-GPU copies.
+  - Live **Spatial (`K=5`) ↔ Temporal (`K=3`, up to 3× upscaling + Halton jitter)** switching via `--mode` or the **`M`** hotkey, split-screen comparison (**`S`**), IBL toggle (**`I`**), and G-Buffer AOV views (**`1`–`6`**).
+
+---
+
+## Architecture Overview
+
+Implements the complete OIDN 3 Spatial (`rtvsd`) and Temporal+Upscaling (`rtvtdu`) pipelines in C++20 and HLSL:
+
+1. **TZA v3 Weight Loader & GPU Matrix Layout Conversion (`src/tza_loader.cpp`, `src/kpunet_dx12.cpp`, `src/dx12_context.cpp`)**
+   - Loads official OIDN 3 `.tza` v3 weight archives (`rtvsd_col_alb_nrm_i8.tza`, `rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza`).
+   - Converts FP16 `InputEmbed` weights via `ConvertLinearAlgebraMatrix` to **`MatrixLayout::MulOptimal`** (Thread scope / Cooperative Vector) or `ColumnMajor` (Wave scope).
+   - Packs INT8 convolution weights into **`[IC/16][tap][OC][16]` K-Sliced ColumnMajor** (`stride = 16 B`) so 16×16 WMMA `matB` loads coalesce into 2 contiguous L0 cache lines.
+2. **Pre-Processing**
+   - **Autoexposure** (`shaders/autoexposure.hlsl`): 16×16 bin luminance average, log2 geometric mean, temporal smoothing.
+   - **Disocclusion** (`shaders/disocclusion.hlsl`): 3×3 min-depth dilation, depth slope, bilinear temporal disocclusion mask.
+   - **InputEmbed** (`shaders/embed_linalg.hlsl` / `embed_fallback.hlsl`): PU transfer function, AOV sanitization, 16-tap Catmull-Rom history warp (native `vector<float16_t, 4>` 8 B/px history/warp buffers), FP16 1×1 `conv_a` → ReLU → `conv_b` → LSQ UINT8 quantization → 2×2 pixel-unshuffle. Uses **SM 6.10 `MatrixScope::Thread + MatrixLayout::MulOptimal` (`F16×F16→F16`)** by default (4 waves `[128]`, 1 thread = 1 pixel, 0 B activation LDS; `--no-thread-mulopt-f16` switches to the bit-exact F32-accumulated Wave32 path).
+3. **KPU-Net Feature Extractor (`UNetFE`)**
+   - **3×3 Spatial Convolution (`shaders/conv3x3_linalg.hlsl`)**: `Matrix<U8,16,16> × Matrix<I8,16,16> → Matrix<I32,16,16>` with optional fused `UpsampleAdd`. Wave32 path uses **`8×16` large tiles** (`10×18` halo), 12-Wave (`OC=96`) / 16-Wave (`OC=128`), K=32 halo loads, sliding-window `matA` reuse, compile-time static `IC`/`OC` specializations (`ic32_oc128`, `ic128_oc128`, `upsrc_ic128_oc128`), and a 2-barrier `gsC` 512-thread `Store4` epilogue.
+   - **Fused 1×1 + Pool / FeConv (`shaders/conv1x1_fused_linalg.hlsl`, `shaders/conv1x1_fused_dec0_thread.hlsl`)**: Fuses `expd_conv` + `proj_conv` (+ residual) + `maxpool2x2` / `fe_conv` (+ E3M4 + 2×2 pixel-shuffle) in LDS, eliminating intermediate VRAM round-trips. Uses a **2-buffer LDS layout (`gsMid` + `gsC` only: `16.5 KB` for `MC=256` [7 WGs/WGP] / `10.5 KB` for `MC=192`)** with hybrid residual handling (VGPR residual cache on Encoder, L2-hot `InSrc` on Decoder). Includes opt-in `--thread-mulopt-i8` (`MatrixScope::Thread + MulOptimal U8×I8→I32` for `dec0`, verified bit-exact on WARP 1.0.23; disabled by default pending AMD driver PSO fix).
+   - **SM 6.6 DP4A Fallback (`shaders/conv3x3_fallback.hlsl`, `shaders/conv1x1_fallback.hlsl`)**: Hardware `dot4add_i8packed` fallback for GPUs without SM 6.10 LinearAlgebra (`--backend auto|linalg|fallback`).
+4. **Multi-Scale Post-Processing & Barrier Batching**
+   - **InputPyramid** (`shaders/input_pyramid.hlsl`): Split into `pyramid_build_spatial.dxil` / `pyramid_build_temporal.dxil`; builds all 5 pyramid levels (L0–L4) in **one `[16,16,1]` dispatch** in packed FP16×4 (`8 B/px`). Temporal path cooperatively caches the 3×3 `InColor` resample halo in LDS (`gsSrc`).
+   - **OutputFilter** (`shaders/output_filter.hlsl`): Specialized for `OUTPUT_K=5` (Spatial) and `OUTPUT_K=3` (Temporal), with `16×16` WG, `gsFine`/`gsCoarse` LDS, in-place unrolled softmax, unused `fw1` load elimination on K=3, and packed FP16×4 history output.
+   - **Batched Resource Barriers & Profiling**: Consolidated D3D12 transition barriers (`0` D3D12 Debug Layer warnings), PIX/RGP `BeginEvent`/`EndEvent` markers on every pass, GPU timestamp profiling (`--profile`), programmatic PIX capture (`--pix-capture`), and automatic shader PDB output (`shader_pdbs/`).
+
+---
+
+## Benchmarks (AMD Radeon RX 9060 XT / Agility SDK 1.621.0 / DXC 1.10.2611.19)
+
+### Standalone Denoiser (`oidn3_dx12_cli`)
+
+| Test Case | Backend | Initial (1×1 RowMajor) | Latest Optimized | Speedup | Quality |
 |---|---|---:|---:|---|---|
-| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32 + Thread F16)` | 31.95 ms | **4.41 ms** (Boost `min 4.39 ms` / 2.2 GHz `5.89 ms`) | **7.2×** (vs DP4A **15.3×**, vs Scalar **31.1×**) | PSNR **43.19 dB** (`--no-thread-mulopt-f16` で bit-exact) |
-| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32 + Thread F16)` | 76.52 ms | **8.21 ms** (Boost `min`) / **11.23 ms** (2.2 GHz `median`) | **9.3×** (vs DP4A **17.0×**) | PSNR **44.68 dB** (`--no-thread-mulopt-f16` で bit-exact) |
-| **Temporal 1.5× (`1280×720→1920×1080`)** | `SM6.10 LinAlg (Wave32 + Thread F16)` | — | **8.88 ms** (Boost `min`) / **12.36 ms** (2.2 GHz `median`) | — | `--no-thread-mulopt-f16` で bit-exact |
-| **Temporal 2× (`960×540→1920×1080`)** | `SM6.10 LinAlg (Wave32 + Thread F16)` | — | **12.11 ms** (2.2 GHz `min`, Boost ~8.9 ms) | — | `--no-thread-mulopt-f16` で bit-exact |
-| **Temporal 2× (`640×360→1280×720`)** | `SM6.10 LinAlg (Wave32 + Thread F16)` | 33.17 ms | **4.86 ms** (`--debug` 単発) / **5.91 ms** (`min`, `--debug`) | **~6.8×** | `--no-thread-mulopt-f16` で bit-exact |
-| **Spatial 1024×1024** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | 136.96 ms (Scalar) | **67.64 ms** (`dot4add_i8packed`) | **2.02×** | スカラ Fallback と bit-exact |
-| **Spatial 1920×1080** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | — | **139.44 ms** (`dot4add_i8packed`) | — | vs LinAlg **66.03 dB** |
+| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32 + Thread F16)` | 31.95 ms | **4.41 ms** (Boost `min 4.39 ms` / 2.2 GHz `5.89 ms`) | **7.2×** (vs DP4A **15.3×**, vs Scalar **31.1×**) | PSNR **43.19 dB** (bit-exact with `--no-thread-mulopt-f16`) |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32 + Thread F16)` | 76.52 ms | **8.21 ms** (Boost `min`) / **11.23 ms** (2.2 GHz `median`) | **9.3×** (vs DP4A **17.0×**) | PSNR **44.68 dB** (bit-exact with `--no-thread-mulopt-f16`) |
+| **Temporal 1.5× (`1280×720→1920×1080`)** | `SM6.10 LinAlg (Wave32 + Thread F16)` | — | **8.88 ms** (Boost `min`) / **12.36 ms** (2.2 GHz `median`) | — | Bit-exact with `--no-thread-mulopt-f16` |
+| **Temporal 2× (`960×540→1920×1080`)** | `SM6.10 LinAlg (Wave32 + Thread F16)` | — | **12.11 ms** (2.2 GHz `min`, ~8.9 ms Boost) | — | Bit-exact with `--no-thread-mulopt-f16` |
+| **Spatial 1024×1024** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | 136.96 ms (Scalar) | **67.64 ms** (`dot4add_i8packed`) | **2.02×** | Bit-exact vs Scalar fallback |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | — | **139.44 ms** (`dot4add_i8packed`) | — | 66.03 dB vs LinAlg |
 
-> ※ ノイズ入力の PSNR は約 19.6 dB。デフォルトの `Thread + MulOptimal (F16×F16→F16)` `input_embed` は F32 累積版に対して PSNR `64.18 dB`（`MeanAbsErr = 0.00094`）。完全 bit-exact が必要な場合は `--no-thread-mulopt-f16` を指定してください。
+### Real-Time RayQuery Sample (`oidn3_dx12_sample`, Zero-Copy GPU, Bounded VNDF + HDR IBL MIS)
 
-## ビルド方法
+| Mode | Resolution | SPP | RayQuery PT (1 Dispatch) | OIDN 3 (Zero-Copy GPU) | Total GPU Time | FPS |
+|---|---|---:|---:|---:|---:|---:|
+| **Spatial** | `1280×720 → 1280×720` | 1 | 1.28 ms | 3.70 ms | **4.98 ms** | **200.8 FPS** |
+| **Spatial** | `1280×720 → 1280×720` | 4 | 4.37 ms | 3.43 ms | **7.80 ms** | **128.3 FPS** |
+| **Temporal 1.5×** | `1280×720 → 1920×1080` | 1 | 1.27 ms | 8.34 ms | **9.61 ms** | **104.1 FPS** |
+| **Temporal 1.5×** | `1280×720 → 1920×1080` | 4 | 4.38 ms | 8.06 ms | **12.44 ms** | **80.4 FPS** |
+| **Spatial 1080p** | `1920×1080 → 1920×1080` | 1 | 1.94 ms | **7.50 ms** | **9.44 ms** | **105.9 FPS** |
 
-まず依存パッケージ（OIDN 3 `oidn3` ブランチ＆重み、Agility SDK 1.621.0、DXC 1.10、WARP 1.0.23）を取得してからビルドします：
+*(1 spp vs 64 spp reference on the sample scene: Noisy `40.21 dB` → OIDN 3 Denoised **`54.16 dB`** [+13.95 dB]; 4 spp: `46.58 dB` → **`55.61 dB`**.)*
+
+---
+
+## Build Instructions
+
+Fetch the third-party dependencies (OIDN 3 `oidn3` branch & weights, Agility SDK 1.621.0, DXC 1.10, WARP 1.0.23) and build with CMake:
 
 ```powershell
-# 1. 依存パッケージを取得 (third_party/ に配置)
+# 1. Fetch dependencies into third_party/
 .\scripts\setup_deps.ps1
 
-# 2. CMake 構成・ビルド
+# 2. Configure & build (compiles all 38 HLSL shaders with DXC 1.10 + library + CLI + RayQuery sample)
 cmake -B build -A x64
 cmake --build build --config Release
 ```
 
-ビルド時に DXC 1.10 (`third_party/dxc`) で全 36 シェーダ（SM 6.10 LinAlg & SM 6.6）がコンパイルされ、DXIL は `shaders/`、PIX デバッグ用のシェーダ PDB (`-Zi -Qstrip_debug -Fd`) は `shader_pdbs/` に自動出力されます（Agility SDK 1.621.0 `D3D12Core.dll` および WARP 1.0.23 `d3d10warp.dll` も実行ファイル横に自動配置）。
+All 38 shaders are compiled into `shaders/`, shader PDBs for PIX debugging into `shader_pdbs/`, and Agility SDK 1.621.0 (`D3D12Core.dll`) + WARP 1.0.23 (`d3d10warp.dll`) are copied automatically beside the executables.
 
-## 実行例 & 主な CLI オプション
+---
+
+## Quick Start Examples
+
+### Real-Time RayQuery Sample (`oidn3_dx12_sample`)
 
 ```powershell
-# 1. テスト用 HDR EXR シーンを生成
+# Interactive Spatial mode (720p, 4 spp, Split-Screen, press 'M' to toggle Temporal live)
+.\build\Release\oidn3_dx12_sample.exe --mode spatial --width 1280 --height 720 --spp 4 --split
+
+# Interactive Temporal 1.5x Upscaling (720p -> 1080p, 1 spp, Split-Screen)
+.\build\Release\oidn3_dx12_sample.exe --mode temporal --width 1280 --height 720 --out-width 1920 --out-height 1080 --spp 1 --split
+
+# Load a custom equirectangular HDR EXR environment map for IBL
+.\build\Release\oidn3_dx12_sample.exe --mode temporal --ibl path/to/env.exr --ibl-intensity 1.2 --spp 2 --split
+```
+
+Controls: **`M`** Spatial↔Temporal | **`S`** Split-Screen | **`D`** Denoise ON/OFF | **`I`** IBL ON/OFF | **`+`/`-`** SPP (1–64) | **`1`–`6`** AOV views | **`Space`** Pause | **`R`** Reset History
+
+### Standalone Denoiser CLI (`oidn3_dx12_cli`)
+
+```powershell
+# Generate a synthetic 1080p noisy HDR EXR test scene
 .\build\Release\oidn3_dx12_cli.exe --gen-test-scene test_scene_1080p 1920 1080
 
-# 2. 実機 GPU で Spatial デノイズ＋プロファイル計測
+# Run on GPU with per-pass timestamp profiling
 .\build\Release\oidn3_dx12_cli.exe --weights third_party/oidn/weights/rtvsd_col_alb_nrm_i8.tza `
   --color test_scene_1080p/color.exr --albedo test_scene_1080p/albedo.exr --normal test_scene_1080p/normal.exr `
   --output test_scene_1080p/denoised.exr --compare test_scene_1080p/reference.exr --iters 20 --profile
 
-# 3. Temporal 1.5x / 2x 超解像＋デノイズ
-.\build\Release\oidn3_dx12_cli.exe --mode temporal --weights third_party/oidn/weights/rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza `
-  --color in/color.exr --albedo in/albedo.exr --spec-albedo in/spec_albedo.exr --normal in/normal.exr `
-  --roughness in/roughness.exr --depth in/depth.exr --motion in/motion.exr `
-  --out-width 1920 --out-height 1080 --output out/denoised_1080p.exr --iters 20 --profile
-
-# 4. WARP 1.0.23 上で SM 6.10 LinearAlgebra + CPU 参照比較（--thread-mulopt-i8 検証も可）
+# Verify bit-exact parity on WARP 1.0.23 against the C++ CPU reference
 .\build\Release\oidn3_dx12_cli.exe --warp --backend linalg --no-thread-mulopt-f16 `
   --color test_scene/color.exr --albedo test_scene/albedo.exr --normal test_scene/normal.exr `
   --output test_scene/denoised_warp.exr --verify-cpu --debug
-
-# 5. Microsoft PIX GPU キャプチャ（1 推論パスを .wpix に保存）
-.\build\Release\oidn3_dx12_cli.exe --pix-capture oidn3_capture.wpix `
-  --color test_scene_1080p/color.exr --albedo test_scene_1080p/albedo.exr --normal test_scene_1080p/normal.exr `
-  --output test_scene_1080p/denoised.exr
 ```
 
-| オプション | 説明 |
-|---|---|
-| `--mode spatial\|temporal` | フィルタモード選択（デフォルト: `spatial`） |
-| `--out-width <N>` / `--out-height <N>` | Temporal モードの出力解像度（最大 3× 超解像） |
-| `--backend auto\|linalg\|fallback` | バックエンド選択（SM 6.10 LinAlg / SM 6.6 DP4A） |
-| `--no-thread-mulopt-f16` | `input_embed` の Thread スコープ `MulOptimal` F16 を無効化（bit-exact F32 累積 Wave パス） |
-| `--thread-mulopt-i8` | `dec0` 向け Thread スコープ `MulOptimal` `U8×I8→I32` を有効化（オプトイン） |
-| `--no-fuse` | 1×1 + Pool / FeConv 融合を無効化（A/B 比較用） |
-| `--iters <N>` / `--profile` | ウォームアップ後 N 回計測 / パス別 GPU タイムスタンプ出力 |
-| `--pix-capture [out.wpix]` | PIX GPU キャプチャを実行 |
-| `--warp` / `--debug` | WARP 1.0.23 ソフトウェアアダプタ使用 / D3D12 Debug Layer 有効化 |
-| `--verify-cpu` / `--compare <ref>` | CPU 参照実装との比較 / 指定 EXR・PFM との差分・PSNR 計測 |
+---
 
-## ライセンス・権利表記 (License & Third-Party Notices)
+## License & Third-Party Notices
 
-- **本リポジトリのオリジナルコード**: **[MIT License](LICENSE)** のもとで公開しており、商用・非商用を問わず誰でも自由に利用・改変・再配布できます。
-- **サードパーティ製コンポーネント・派生元の帰属**: Intel® Open Image Denoise 3（**Apache License 2.0**）をはじめとするサードパーティ由来のアルゴリズム仕様・モデル重み・依存ライブラリ（TinyEXR / miniz / DirectX 12 Agility SDK / DXC / WARP）のライセンスおよび著作権表記は **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** を参照してください。
+- **Original code in this repository**: Licensed under the **[MIT License](LICENSE)** — free for commercial and non-commercial use, modification, and redistribution.
+- **Third-party components & attributions**: Portions derived from **Intel® Open Image Denoise 3** (KPU-Net architecture, mathematical formulations/constants, and `.tza` pre-trained weights) remain governed by the **Apache License 2.0**, and other build-time dependencies (TinyEXR, miniz, DirectX 12 Agility SDK, DXC, WARP) remain governed by their respective licenses. See **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** for full attributions.
