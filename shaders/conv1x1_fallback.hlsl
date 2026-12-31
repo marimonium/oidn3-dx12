@@ -1,5 +1,6 @@
-// OIDN 3 Pointwise 1x1 Quantized Convolution + MaxPool2x2 Fallback (SM 6.6)
-// Bit-exact match with conv1x1_linalg.hlsl.
+// OIDN 3 Pointwise 1x1 Quantized Convolution + MaxPool2x2 Fallback (SM 6.6 + Hardware DP4A)
+// Bit-exact match with conv1x1_linalg.hlsl using dot4add_i8packed:
+//   sum(u8 * i8) = sum((u8 - 128) * i8) + 128 * sum(i8)
 #include "common.hlsli"
 
 cbuffer Conv1x1CB : register(b0) {
@@ -15,7 +16,7 @@ cbuffer Conv1x1CB : register(b0) {
 
 ByteAddressBuffer       InSrc    : register(t0);
 ByteAddressBuffer       InRes    : register(t1);
-ByteAddressBuffer       Weights  : register(t2);
+ByteAddressBuffer       Weights  : register(t2); // [OCPadded][IC] I8 ColMajor + int32 offset[OCPadded]
 StructuredBuffer<float> ScaleBuf : register(t3);
 StructuredBuffer<float> BiasBuf  : register(t4);
 
@@ -24,6 +25,8 @@ RWByteAddressBuffer     OutDst   : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint totalPixels = H * W;
+    uint offBase = OCPadded * IC;
+
     if (mode != 2u) {
         uint oc4Count = OC >> 2;
         uint idx = dtid.x;
@@ -33,19 +36,39 @@ void main(uint3 dtid : SV_DispatchThreadID) {
 
         uint ocBase = oc4 * 4u;
         uint srcBase = pIdx * IC;
-        int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+        uint4 initOff = Weights.Load4(offBase + ocBase * 4u);
+        int acc0 = asint(initOff.x);
+        int acc1 = asint(initOff.y);
+        int acc2 = asint(initOff.z);
+        int acc3 = asint(initOff.w);
 
-        for (uint ic = 0u; ic < IC; ic += 4u) {
-            uint s = InSrc.Load(srcBase + ic);
-            [unroll]
-            for (uint k = 0u; k < 4u; ++k) {
-                int a = int((s >> (k * 8u)) & 0xFFu);
-                uint wPacked = Weights.Load((ic + k) * OCPadded + ocBase);
-                acc0 += a * (int(wPacked << 24) >> 24);
-                acc1 += a * (int(wPacked << 16) >> 24);
-                acc2 += a * (int(wPacked <<  8) >> 24);
-                acc3 += a * (int(wPacked)       >> 24);
-            }
+        uint wBase = ocBase * IC;
+        for (uint ic = 0u; ic < IC; ic += 16u) {
+            uint4 s4 = InSrc.Load4(srcBase + ic) ^ 0x80808080u;
+
+            uint4 w0 = Weights.Load4(wBase + 0u * IC + ic);
+            acc0 = dot4add_i8packed(s4.x, w0.x, acc0);
+            acc0 = dot4add_i8packed(s4.y, w0.y, acc0);
+            acc0 = dot4add_i8packed(s4.z, w0.z, acc0);
+            acc0 = dot4add_i8packed(s4.w, w0.w, acc0);
+
+            uint4 w1 = Weights.Load4(wBase + 1u * IC + ic);
+            acc1 = dot4add_i8packed(s4.x, w1.x, acc1);
+            acc1 = dot4add_i8packed(s4.y, w1.y, acc1);
+            acc1 = dot4add_i8packed(s4.z, w1.z, acc1);
+            acc1 = dot4add_i8packed(s4.w, w1.w, acc1);
+
+            uint4 w2 = Weights.Load4(wBase + 2u * IC + ic);
+            acc2 = dot4add_i8packed(s4.x, w2.x, acc2);
+            acc2 = dot4add_i8packed(s4.y, w2.y, acc2);
+            acc2 = dot4add_i8packed(s4.z, w2.z, acc2);
+            acc2 = dot4add_i8packed(s4.w, w2.w, acc2);
+
+            uint4 w3 = Weights.Load4(wBase + 3u * IC + ic);
+            acc3 = dot4add_i8packed(s4.x, w3.x, acc3);
+            acc3 = dot4add_i8packed(s4.y, w3.y, acc3);
+            acc3 = dot4add_i8packed(s4.z, w3.z, acc3);
+            acc3 = dot4add_i8packed(s4.w, w3.w, acc3);
         }
 
         uint resWord = (mode == 1u) ? InRes.Load(pIdx * OC + ocBase) : 0u;
@@ -82,22 +105,26 @@ void main(uint3 dtid : SV_DispatchThreadID) {
 
         int acc[16];
         [unroll]
-        for (uint j = 0u; j < 16u; ++j) acc[j] = 0;
+        for (uint d = 0u; d < 4u; ++d) {
+            uint4 initOff = Weights.Load4(offBase + (rawBase + d * 4u) * 4u);
+            acc[d * 4u + 0u] = asint(initOff.x);
+            acc[d * 4u + 1u] = asint(initOff.y);
+            acc[d * 4u + 2u] = asint(initOff.z);
+            acc[d * 4u + 3u] = asint(initOff.w);
+        }
 
-        for (uint ic = 0u; ic < IC; ic += 4u) {
-            uint s = InSrc.Load(srcBase + ic);
+        uint wBase = rawBase * IC;
+        for (uint ic = 0u; ic < IC; ic += 16u) {
+            uint4 s4 = InSrc.Load4(srcBase + ic) ^ 0x80808080u;
             [unroll]
-            for (uint k = 0u; k < 4u; ++k) {
-                int a = int((s >> (k * 8u)) & 0xFFu);
-                uint wRow = (ic + k) * OCPadded + rawBase;
-                [unroll]
-                for (uint d = 0u; d < 4u; ++d) {
-                    uint wPacked = Weights.Load(wRow + d * 4u);
-                    acc[d * 4u + 0u] += a * (int(wPacked << 24) >> 24);
-                    acc[d * 4u + 1u] += a * (int(wPacked << 16) >> 24);
-                    acc[d * 4u + 2u] += a * (int(wPacked <<  8) >> 24);
-                    acc[d * 4u + 3u] += a * (int(wPacked)       >> 24);
-                }
+            for (uint j = 0u; j < 16u; ++j) {
+                uint4 w4 = Weights.Load4(wBase + j * IC + ic);
+                int a = acc[j];
+                a = dot4add_i8packed(s4.x, w4.x, a);
+                a = dot4add_i8packed(s4.y, w4.y, a);
+                a = dot4add_i8packed(s4.z, w4.z, a);
+                a = dot4add_i8packed(s4.w, w4.w, a);
+                acc[j] = a;
             }
         }
 
@@ -122,6 +149,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     }
 }
 
+// 2x2 MaxPool for U8 HWC tensors: [H][W][OC] -> [H/2][W/2][OC]
 [numthreads(64, 1, 1)]
 void cs_maxpool2x2(uint3 dtid : SV_DispatchThreadID) {
     uint outH = H >> 1;

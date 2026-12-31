@@ -153,12 +153,38 @@ struct Denoiser::Impl {
   GpuBuffer bufPyr[5];
   GpuBuffer bufFilt[5];
 
-  // Upload RowMajor weight tensor and, when LinearAlgebra is active, convert it to ColumnMajor
-  // on the GPU via ID3D12GraphicsCommandList13::ConvertLinearAlgebraMatrix (with CPU fallback).
+  // Upload RowMajor weight tensor:
+  // - When LinearAlgebra is active: convert to ColumnMajor on GPU via ConvertLinearAlgebraMatrix.
+  // - When SM 6.6 Fallback is active (INT8 convs, elemBytes==1): pack to ColumnMajor [batch][OC][IC]
+  //   and append int32_t offset[OC] = 128 * sum_{batch,ic} w for bit-exact DP4A (dot4add_i8packed).
   GpuBuffer uploadAndConvertWeight(const void* rowMajorData, uint32_t numRows, uint32_t numCols,
-                                   uint32_t elemBytes, uint32_t batchCount) {
+                                   uint32_t elemBytes, uint32_t batchCount, bool appendDp4aOffset = false) {
     const uint64_t totalBytes = static_cast<uint64_t>(batchCount) * numRows * numCols * elemBytes;
     if (!ctx.info().usingLinAlg) {
+      if (appendDp4aOffset && elemBytes == 1u) {
+        const int8_t* src = static_cast<const int8_t*>(rowMajorData);
+        const uint64_t offsetBytes = static_cast<uint64_t>(numCols) * sizeof(int32_t);
+        std::vector<uint8_t> packed(static_cast<size_t>(totalBytes + offsetBytes), 0);
+        std::vector<int32_t> sums(numCols, 0);
+        const size_t matElems = static_cast<size_t>(numRows) * numCols;
+        for (uint32_t b = 0; b < batchCount; ++b) {
+          const int8_t* sMat = src + b * matElems;
+          int8_t* dMat = reinterpret_cast<int8_t*>(packed.data() + b * matElems);
+          for (uint32_t r = 0; r < numRows; ++r) {
+            for (uint32_t c = 0; c < numCols; ++c) {
+              int8_t v = sMat[static_cast<size_t>(r) * numCols + c];
+              dMat[static_cast<size_t>(c) * numRows + r] = v;
+              sums[c] += static_cast<int32_t>(v);
+            }
+          }
+        }
+        int32_t* dstOff = reinterpret_cast<int32_t*>(packed.data() + totalBytes);
+        for (uint32_t c = 0; c < numCols; ++c) dstOff[c] = sums[c] * 128;
+
+        GpuBuffer buf = ctx.createDefaultBuffer(packed.size(), false);
+        ctx.uploadBufferSync(buf, packed.data(), packed.size());
+        return buf;
+      }
       GpuBuffer buf = ctx.createDefaultBuffer(totalBytes, false);
       ctx.uploadBufferSync(buf, rowMajorData, totalBytes);
       return buf;
@@ -208,7 +234,7 @@ struct Denoiser::Impl {
     } else {
       std::vector<int8_t> wPack = is3x3 ? repackWeight3x3I8(w, static_cast<int>(dst.OCPadded))
                                         : repackWeight1x1I8(w, static_cast<int>(dst.OCPadded));
-      dst.weight = uploadAndConvertWeight(wPack.data(), dst.IC, dst.OCPadded, 1u, batchCount);
+      dst.weight = uploadAndConvertWeight(wPack.data(), dst.IC, dst.OCPadded, 1u, batchCount, true);
     }
     auto sPad = padFloat1D(s, static_cast<int>(dst.OCPadded));
     auto bPad = padFloat1D(b, static_cast<int>(dst.OCPadded));

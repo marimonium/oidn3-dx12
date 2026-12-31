@@ -33,11 +33,12 @@ OIDN 3 の全パイプライン（前処理・量子化 KPU-Net 推論・後処�
 
 | テストケース | バックエンド / 精度 | 最適化前 (1×1 RowMajor) | 最適化後 (4-Wave + ColMajor + DXIL特化 + LDS整列) | 倍率 | 品質 |
 |---|---|---|---|---|---|
-| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 31.95 ms | **7.42 ms** | **4.31×** (vs Fallback **20.0×**) | PSNR **43.19 dB** (`最適化前後ビット完全一致`) |
+| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 31.95 ms | **7.42 ms** | **4.31×** (vs DP4A Fallback **9.1×**) | PSNR **43.19 dB** (`最適化前後ビット完全一致`) |
 | **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32, FP8_E4M3FN)` | 33.54 ms | **10.60 ms** | **3.16×** | PSNR **39.37 dB** |
-| **Spatial 1024×1024** (`rtvsd`) | `SM6.6 Fallback (INT8)` | 148.51 ms | 148.51 ms | — | — |
-| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 76.52 ms | **18.46 ms** | **4.15×** | PSNR **44.68 dB** (`最適化前後ビット完全一致`) |
+| **Spatial 1024×1024** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | 136.96 ms (Scalar) | **67.64 ms** (`dot4add_i8packed`) | **2.02×** | スカラ Fallback と **ビット完全一致** |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32, INT8)` | 76.52 ms | **18.46 ms** | **4.15×** (vs DP4A Fallback **7.55×**) | PSNR **44.68 dB** (`最適化前後ビット完全一致`) |
 | **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32, FP8_E4M3FN)` | 78.21 ms | **18.42 ms** | **4.25×** | PSNR **39.58 dB** |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | — | **139.44 ms** (`dot4add_i8packed`) | — | vs LinAlg **66.03 dB** |
 | **Temporal 2× (`640×360→1280×720`)** | `SM6.10 LinAlg (Wave32, INT8)` | 33.17 ms | **7.69–9.84 ms** | **3.4–4.3×** | `最適化前後ビット完全一致` |
 | **Temporal 2× (`640×360→1280×720`)** | `SM6.10 LinAlg (Wave32, FP8_E4M3FN)` | 36.25 ms | **9.97 ms** | **3.64×** | vs INT8 **49.26 dB** |
 
