@@ -74,4 +74,9 @@ cmake --build build --config Release
 .\build\Release\oidn3_dx12_cli.exe --backend auto `
   --color test_scene/color.exr --albedo test_scene/albedo.exr --normal test_scene/normal.exr `
   --output test_scene/denoised_gpu.exr --compare test_scene/denoised_linalg.exr
+
+# 4. Microsoft PIX GPU キャプチャを実行（1 推論パスを .wpix に保存、PIX GUI でそのまま ISA/タイムライン解析可）
+.\build\Release\oidn3_dx12_cli.exe --backend linalg --precision int8 --pix-capture oidn3_capture.wpix `
+  --color test_scene/color.exr --albedo test_scene/albedo.exr --normal test_scene/normal.exr `
+  --output test_scene/denoised_gpu.exr
 ```

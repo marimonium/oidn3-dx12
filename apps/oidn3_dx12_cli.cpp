@@ -1,5 +1,15 @@
 #include "oidn3_dx12.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shlobj.h>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -8,6 +18,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 // Export DirectX 12 Agility SDK 1.621.0 (Shader Model 6.10 LinearAlgebra)
 extern "C" {
@@ -42,6 +53,8 @@ void printUsage() {
     "  --precision int8|fp8        U-Net matrix precision (default: int8; fp8 uses E4M3FN)\n"
     "  --iters <N>                 Timed benchmark iterations after 1 warmup (default: 1)\n"
     "  --profile                   Print per-pass GPU timestamp breakdown\n"
+    "  --pix-capture [out.wpix]    Programmatic PIX GPU capture of 1 inference pass\n"
+    "  --pix-dll <path>            Explicit path to WinPixGpuCapturer.dll (optional)\n"
     "  --warp                      Use WARP 1.0.23 software adapter (supports SM 6.10 LinAlg)\n"
     "  --shader-dir <dir>          Directory containing compiled .dxil shaders (default: shaders)\n"
     "  --debug                     Enable D3D12 debug layer\n"
@@ -138,6 +151,108 @@ void printMetrics(const char* label, const ImageMetrics& m) {
               label, m.meanAbsError, m.maxAbsError, m.rmse, m.psnrDb);
 }
 
+struct PixGpuCapturer {
+  // ABI matching Microsoft WinPixEventRuntime (pix3.h / pix3_win.h)
+  struct GpuCaptureParameters {
+    PCWSTR FileName;
+  };
+  using BeginCaptureFn  = HRESULT(WINAPI*)(const GpuCaptureParameters*);
+  using EndCaptureFn    = HRESULT(WINAPI*)(BOOL discard);
+  using IsAttachedFn    = BOOL(WINAPI*)();
+
+  HMODULE mod = nullptr;
+  BeginCaptureFn beginFn = nullptr;
+  EndCaptureFn   endFn   = nullptr;
+  IsAttachedFn   isAttachedFn = nullptr;
+  bool           wasInjectedByPix = false;
+  std::wstring   loadedPath;
+
+  static std::wstring findLatestWinPixGpuCapturer() {
+    PWSTR progFiles = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &progFiles)) || !progFiles)
+      return {};
+    std::filesystem::path pixRoot = std::filesystem::path(progFiles) / L"Microsoft PIX";
+    CoTaskMemFree(progFiles);
+    if (!std::filesystem::exists(pixRoot)) return {};
+
+    std::wstring newestVer;
+    std::filesystem::path bestDll;
+    for (const auto& entry : std::filesystem::directory_iterator(pixRoot)) {
+      if (!entry.is_directory()) continue;
+      auto candidate = entry.path() / L"WinPixGpuCapturer.dll";
+      if (std::filesystem::exists(candidate)) {
+        std::wstring ver = entry.path().filename().wstring();
+        if (ver > newestVer) {
+          newestVer = ver;
+          bestDll = candidate;
+        }
+      }
+    }
+    return bestDll.wstring();
+  }
+
+  void loadBeforeDeviceCreation(const std::string& explicitDllPath) {
+    mod = GetModuleHandleW(L"WinPixGpuCapturer.dll");
+    if (mod) {
+      wasInjectedByPix = true;
+      wchar_t buf[MAX_PATH]{};
+      GetModuleFileNameW(mod, buf, MAX_PATH);
+      loadedPath = buf;
+    } else {
+      std::wstring dllPath;
+      if (!explicitDllPath.empty()) {
+        dllPath = std::filesystem::path(explicitDllPath).wstring();
+      } else {
+        dllPath = findLatestWinPixGpuCapturer();
+      }
+      if (dllPath.empty() || !std::filesystem::exists(dllPath)) {
+        throw std::runtime_error(
+            "WinPixGpuCapturer.dll not found. Install Microsoft PIX for Windows or pass --pix-dll <path>.");
+      }
+      mod = LoadLibraryW(dllPath.c_str());
+      if (!mod) {
+        throw std::runtime_error("LoadLibraryW failed for WinPixGpuCapturer.dll (err=" +
+                                 std::to_string(GetLastError()) + ")");
+      }
+      loadedPath = dllPath;
+    }
+    beginFn      = reinterpret_cast<BeginCaptureFn>(GetProcAddress(mod, "BeginProgrammaticGpuCapture"));
+    endFn        = reinterpret_cast<EndCaptureFn>(GetProcAddress(mod, "EndProgrammaticGpuCapture"));
+    isAttachedFn = reinterpret_cast<IsAttachedFn>(GetProcAddress(mod, "GetIsAttachedToPix"));
+    if (!beginFn || !endFn) {
+      throw std::runtime_error("WinPixGpuCapturer.dll missing Begin/EndProgrammaticGpuCapture exports");
+    }
+  }
+
+  bool isAttachedToPixUi() const {
+    return wasInjectedByPix;
+  }
+
+  void beginCapture(const std::wstring& absWpixPath, bool explicitPath) {
+    GpuCaptureParameters params{};
+    // If attached to PIX GUI/pixtool without explicit output path, pass nullptr so PIX UI receives it
+    params.FileName = (isAttachedToPixUi() && !explicitPath) ? nullptr : absWpixPath.c_str();
+    HRESULT hr = beginFn(&params);
+    if (FAILED(hr)) {
+      char buf[128];
+      std::snprintf(buf, sizeof(buf), "PIX BeginProgrammaticGpuCapture failed (HRESULT=0x%08X)",
+                    static_cast<unsigned>(hr));
+      throw std::runtime_error(buf);
+    }
+  }
+
+  void endCapture(bool discard = false) {
+    if (!endFn) return;
+    HRESULT hr = endFn(discard ? TRUE : FALSE);
+    if (FAILED(hr)) {
+      char buf[128];
+      std::snprintf(buf, sizeof(buf), "PIX EndProgrammaticGpuCapture failed (HRESULT=0x%08X)",
+                    static_cast<unsigned>(hr));
+      throw std::runtime_error(buf);
+    }
+  }
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -152,6 +267,10 @@ int main(int argc, char** argv) {
     int benchIters = 1;
     std::optional<float> fixedExposure;
     bool verifyCpu = false;
+    bool pixCapture = false;
+    bool pixCaptureExplicitPath = false;
+    std::string pixCapturePath = "oidn3_capture.wpix";
+    std::string pixDllPath;
 
     for (int i = 1; i < argc; ++i) {
       std::string arg = argv[i];
@@ -200,6 +319,14 @@ int main(int argc, char** argv) {
       }
       else if (arg == "--iters") benchIters = std::max(1, std::stoi(next()));
       else if (arg == "--profile") cfg.enableProfiling = true;
+      else if (arg == "--pix-capture") {
+        pixCapture = true;
+        if (i + 1 < argc && argv[i + 1][0] != '-') {
+          pixCapturePath = argv[++i];
+          pixCaptureExplicitPath = true;
+        }
+      }
+      else if (arg == "--pix-dll") pixDllPath = next();
       else if (arg == "--warp") cfg.useWarp = true;
       else if (arg == "--shader-dir") cfg.shaderDir = next();
       else if (arg == "--debug") cfg.enableDebugLayer = true;
@@ -251,6 +378,17 @@ int main(int argc, char** argv) {
     HostImage outImg{ outW, outH, colorImg.channels, true,
                       std::vector<float>(static_cast<size_t>(outW) * outH * colorImg.channels, 0.0f) };
 
+    PixGpuCapturer pix;
+    std::filesystem::path absPixPath;
+    if (pixCapture) {
+      pix.loadBeforeDeviceCreation(pixDllPath);
+      absPixPath = std::filesystem::absolute(pixCapturePath);
+      if (absPixPath.has_parent_path()) {
+        std::filesystem::create_directories(absPixPath.parent_path());
+      }
+      std::printf("PIX DLL : %ls (attached=%d)\n", pix.loadedPath.c_str(), pix.isAttachedToPixUi() ? 1 : 0);
+    }
+
     Denoiser denoiser;
     denoiser.init(cfg, mode, weightsPath);
     const auto& info = denoiser.getDeviceInfo();
@@ -269,7 +407,25 @@ int main(int argc, char** argv) {
                 colorImg.width, colorImg.height, colorImg.channels,
                 outImg.width, outImg.height, outImg.channels, weightsPath.c_str());
 
-    double ms = denoiser.execute(inputs, outImg.view());
+    double ms = 0.0;
+    if (pixCapture) {
+      // 1 warmup pass outside capture so working buffers are allocated cleanly
+      denoiser.execute(inputs, outImg.view());
+      if (mode == FilterMode::Temporal) denoiser.resetHistory();
+
+      pix.beginCapture(absPixPath.wstring(), pixCaptureExplicitPath);
+      ms = denoiser.execute(inputs, outImg.view());
+      pix.endCapture(false);
+
+      if (!pix.isAttachedToPixUi() || pixCaptureExplicitPath) {
+        std::printf("PIX Capture saved: %s (captured pass: %.2f ms)\n",
+                    absPixPath.string().c_str(), ms);
+      } else {
+        std::printf("PIX Capture completed in attached PIX session (captured pass: %.2f ms)\n", ms);
+      }
+    } else {
+      ms = denoiser.execute(inputs, outImg.view());
+    }
     if (benchIters > 1) {
       // First run was warmup; collect benchIters timed runs and report median & avg
       std::vector<double> times;

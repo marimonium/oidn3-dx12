@@ -105,7 +105,7 @@ target_link_libraries(oidn3_dx12 PUBLIC tinyexr_lib d3d12 dxgi)
 # CLI & Verification Tool
 # ---------------------------------------------------------------------------
 add_executable(oidn3_dx12_cli apps/oidn3_dx12_cli.cpp)
-target_link_libraries(oidn3_dx12_cli PRIVATE oidn3_dx12)
+target_link_libraries(oidn3_dx12_cli PRIVATE oidn3_dx12 shell32 ole32)
 
 # Copy Agility SDK 1.621.0, WARP 1.0.23, and compiled DXIL shaders next to executable
 add_custom_command(TARGET oidn3_dx12_cli POST_BUILD

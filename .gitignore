@@ -24,9 +24,10 @@ Thumbs.db
 # Downloaded third-party binaries & SDKs (fetched via scripts/setup_deps.ps1)
 third_party/
 
-# Generated test scenes & output images
+# Generated test scenes, captures & output images
 test_scene/
 test_scene_*/
 *.exr
 *.pfm
 *.tza
+*.wpix

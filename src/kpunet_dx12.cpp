@@ -604,6 +604,10 @@ struct Denoiser::Impl {
 
     ctx.beginCommands();
     auto* cmd = ctx.cmdList();
+    {
+      const char* frameMarker = (mode == FilterMode::Temporal) ? "OIDN3_KPU_Net_Temporal" : "OIDN3_KPU_Net_Spatial";
+      cmd->BeginEvent(1, frameMarker, static_cast<UINT>(std::strlen(frameMarker) + 1));
+    }
 
     // 1. Autoexposure
     if (!hasFixedExp) {
@@ -857,6 +861,7 @@ struct Denoiser::Impl {
       ctx.endPass();
     }
 
+    cmd->EndEvent(); // OIDN3_KPU_Net_*
     double gpuMs = ctx.endCommandsAndWait();
 
     // Readback output image
