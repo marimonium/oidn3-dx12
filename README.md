@@ -45,7 +45,7 @@ Implements the complete OIDN 3 Spatial (`rtvsd`) and Temporal+Upscaling (`rtvtdu
 3. **KPU-Net Feature Extractor (`UNetFE`)**
    - **3×3 Spatial Convolution (`shaders/conv3x3_linalg.hlsl`)**: `Matrix<U8,16,16> × Matrix<I8,16,16> → Matrix<I32,16,16>` with optional fused `UpsampleAdd`. Wave32 path uses **`8×16` large tiles** (`10×18` halo), 12-Wave (`OC=96`) / 16-Wave (`OC=128`), K=32 halo loads, sliding-window `matA` reuse, compile-time static `IC`/`OC` specializations (`ic32_oc128`, `ic128_oc128`, `upsrc_ic128_oc128`), and a 2-barrier `gsC` 512-thread `Store4` epilogue.
    - **Fused 1×1 + Pool / FeConv (`shaders/conv1x1_fused_linalg.hlsl`, `shaders/conv1x1_fused_dec0_thread.hlsl`)**: Fuses `expd_conv` + `proj_conv` (+ residual) + `maxpool2x2` / `fe_conv` (+ E3M4 + 2×2 pixel-shuffle) in LDS, eliminating intermediate VRAM round-trips. Uses a **2-buffer LDS layout (`gsMid` + `gsC` only: `16.5 KB` for `MC=256` [7 WGs/WGP] / `10.5 KB` for `MC=192`)** with hybrid residual handling (VGPR residual cache on Encoder, L2-hot `InSrc` on Decoder). Includes opt-in `--thread-mulopt-i8` (`MatrixScope::Thread + MulOptimal U8×I8→I32` for `dec0`, verified bit-exact on WARP 1.0.23; disabled by default pending AMD driver PSO fix).
-   - **SM 6.6 DP4A Fallback (`shaders/conv3x3_fallback.hlsl`, `shaders/conv1x1_fallback.hlsl`)**: Hardware `dot4add_i8packed` fallback for GPUs without SM 6.10 LinearAlgebra (`--backend auto|linalg|fallback`).
+   - **SM 6.6 DP4A Fallback (`shaders/embed_fallback.hlsl`, `shaders/conv3x3_fallback.hlsl`, `shaders/conv1x1_fallback.hlsl`, `shaders/conv1x1_fused_fallback.hlsl`)**: Optimized SM 6.6 compatible path (`--backend auto|linalg|fallback`) featuring specialized Spatial/Temporal `InputEmbed` (pre-unpacked K$-uniform F32 weights + 4 KB `gsPack` `Store4` epilogue), LDS-tiled `dot4add_i8packed` 3×3 convolutions, and fused 1×1+pool/fe kernels (100% bit-exact with scalar fallback).
 4. **Multi-Scale Post-Processing & Barrier Batching**
    - **InputPyramid** (`shaders/input_pyramid.hlsl`): Split into `pyramid_build_spatial.dxil` / `pyramid_build_temporal.dxil`; builds all 5 pyramid levels (L0–L4) in **one `[16,16,1]` dispatch** in packed FP16×4 (`8 B/px`). Temporal path cooperatively caches the 3×3 `InColor` resample halo in LDS (`gsSrc`).
    - **OutputFilter** (`shaders/output_filter.hlsl`): Specialized for `OUTPUT_K=5` (Spatial) and `OUTPUT_K=3` (Temporal), with `16×16` WG, `gsFine`/`gsCoarse` LDS, in-place unrolled softmax, unused `fw1` load elimination on K=3, and packed FP16×4 history output.
@@ -57,14 +57,34 @@ Implements the complete OIDN 3 Spatial (`rtvsd`) and Temporal+Upscaling (`rtvtdu
 
 ### Standalone Denoiser (`oidn3_dx12_cli`)
 
-| Test Case | Backend | Initial (1×1 RowMajor) | Latest Optimized | Speedup | Quality |
-|---|---|---:|---:|---|---|
-| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32 + Thread F16)` | 31.95 ms | **4.41 ms** (Boost `min 4.39 ms` / 2.2 GHz `5.89 ms`) | **7.2×** (vs DP4A **15.3×**, vs Scalar **31.1×**) | PSNR **43.19 dB** (bit-exact with `--no-thread-mulopt-f16`) |
-| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32 + Thread F16)` | 76.52 ms | **8.21 ms** (Boost `min`) / **11.23 ms** (2.2 GHz `median`) | **9.3×** (vs DP4A **17.0×**) | PSNR **44.68 dB** (bit-exact with `--no-thread-mulopt-f16`) |
-| **Temporal 1.5× (`1280×720→1920×1080`)** | `SM6.10 LinAlg (Wave32 + Thread F16)` | — | **8.88 ms** (Boost `min`) / **12.36 ms** (2.2 GHz `median`) | — | Bit-exact with `--no-thread-mulopt-f16` |
-| **Temporal 2× (`960×540→1920×1080`)** | `SM6.10 LinAlg (Wave32 + Thread F16)` | — | **12.11 ms** (2.2 GHz `min`, ~8.9 ms Boost) | — | Bit-exact with `--no-thread-mulopt-f16` |
-| **Spatial 1024×1024** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | 136.96 ms (Scalar) | **67.64 ms** (`dot4add_i8packed`) | **2.02×** | Bit-exact vs Scalar fallback |
-| **Spatial 1920×1080** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | — | **139.44 ms** (`dot4add_i8packed`) | — | 66.03 dB vs LinAlg |
+| Test Case | Backend | GPU Time | Quality |
+|---|---|---:|---|
+| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg` | **4.39 ms** (`min`) / 5.89 ms (2.2 GHz) | PSNR **43.19 dB** |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg` | **8.21 ms** (`min`) / 11.23 ms (2.2 GHz) | PSNR **44.68 dB** |
+| **Temporal 1.5× (`1280×720→1920×1080`)** | `SM6.10 LinAlg` | **8.88 ms** (`min`) / 12.36 ms (2.2 GHz) | Bit-exact (`--no-thread-mulopt-f16`) |
+| **Temporal 2× (`960×540→1920×1080`)** | `SM6.10 LinAlg` | **~8.9 ms** (Boost) / 12.11 ms (2.2 GHz) | Bit-exact (`--no-thread-mulopt-f16`) |
+| **Spatial 1024×1024** (`rtvsd`) | `SM6.6 Fallback` | **10.80 ms** (`min`) / 11.63 ms (`median`) | Bit-exact vs Scalar |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.6 Fallback` | **23.22 ms** (`min`) / 27.42 ms (`median`) | Bit-exact vs Scalar |
+| **Temporal 2× (`640×360→1280×720`)** | `SM6.6 Fallback` | **11.26 ms** (`min`) / 11.32 ms (`median`) | Bit-exact vs Scalar |
+
+<details>
+<summary><strong>Optimization History</strong></summary>
+
+#### SM 6.10 LinearAlgebra
+| Stage | Spatial 1024² | Spatial 1080p | Key Change |
+|---|---:|---:|---|
+| Initial | 31.95 ms | 76.52 ms | 1×1 RowMajor baseline |
+| Latest | **4.39 ms** (**7.3×**) | **8.21 ms** (**9.3×**) | Wave32 K-Sliced weights, 8×16 conv3x3 + static `IC`/`OC`, 2-buffer fused 1×1 LDS, Thread-scope `MulOptimal` F16 `InputEmbed` |
+
+#### SM 6.6 Fallback
+| Stage | Spatial 1024² | Spatial 1080p | Temporal 2× (720p out) | Key Change |
+|---|---:|---:|---:|---|
+| Scalar Baseline | 136.96 ms | — | — | Initial SM 6.6 scalar loops |
+| DP4A Baseline | 67.64 ms | 139.44 ms | 67.35 ms | `dot4add_i8packed` INT8 convs |
+| LDS + Fused 1×1 (PR #1) | 19.16 ms | 41.66 ms | 23.89 ms | LDS-tiled 3×3 & fused 1×1+pool/fe |
+| Optimized `InputEmbed` | **10.80 ms** (**12.7×**) | **23.22 ms** (**6.0×**) | **11.26 ms** (**6.0×**) | Specialized Spatial/Temporal, K$-uniform F32 weights, 4 KB `gsPack` `Store4` |
+
+</details>
 
 ### Real-Time RayQuery Sample (`oidn3_dx12_sample`, Zero-Copy GPU, Bounded VNDF + HDR IBL MIS)
 
@@ -88,12 +108,12 @@ Fetch the third-party dependencies (OIDN 3 `oidn3` branch & weights, Agility SDK
 # 1. Fetch dependencies into third_party/
 .\scripts\setup_deps.ps1
 
-# 2. Configure & build (compiles all 38 HLSL shaders with DXC 1.10 + library + CLI + RayQuery sample)
+# 2. Configure & build (compiles all 44 HLSL shaders with DXC 1.10 + library + CLI + RayQuery sample)
 cmake -B build -A x64
 cmake --build build --config Release
 ```
 
-All 38 shaders are compiled into `shaders/`, shader PDBs for PIX debugging into `shader_pdbs/`, and Agility SDK 1.621.0 (`D3D12Core.dll`) + WARP 1.0.23 (`d3d10warp.dll`) are copied automatically beside the executables.
+All 44 shaders are compiled into `shaders/`, shader PDBs for PIX debugging into `shader_pdbs/`, and Agility SDK 1.621.0 (`D3D12Core.dll`) + WARP 1.0.23 (`d3d10warp.dll`) are copied automatically beside the executables.
 
 ---
 

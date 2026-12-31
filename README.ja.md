@@ -43,7 +43,7 @@ OIDN 3 の全パイプライン（前処理・量子化 KPU-Net 推論・マル�
 3. **KPU-Net 特徴抽出器 (`UNetFE`)**
    - **`shaders/conv3x3_linalg.hlsl`**: `8×16` 大タイル、12-Wave (`OC=96`) / 16-Wave (`OC=128`)、K=32 ハローロード、主要 3 形状（`ic32_oc128` / `ic128_oc128` / `upsrc_ic128_oc128`）の **静的 `IC`/`OC` 定数化**、2-barrier `gsC` 512 スレッド `Store4` エピローグ。
    - **`shaders/conv1x1_fused_linalg.hlsl` / `shaders/conv1x1_fused_dec0_thread.hlsl`**: `expd` + `proj`(+残差) + `pool` / `fe_conv` を LDS 内で融合。**2 バッファ LDS 構成（`gsMid` + `gsC`：`16.5 KB` [`MC=256`, 7 WGs/WGP] / `10.5 KB` [`MC=192`]）** とハイブリッド残差戦略を採用。オプトイン `--thread-mulopt-i8`（`dec0` 用 Thread スコープ `U8×I8→I32`、WARP 1.0.23 で bit-exact 確認済み）も搭載。
-   - **SM 6.6 DP4A フォールバック (`conv3x3_fallback.hlsl` / `conv1x1_fallback.hlsl`)**: `dot4add_i8packed` による SM 6.6 互換パス（`--backend auto|linalg|fallback`）。
+   - **SM 6.6 DP4A フォールバック (`embed_fallback.hlsl` / `conv3x3_fallback.hlsl` / `conv1x1_fallback.hlsl` / `conv1x1_fused_fallback.hlsl`)**: Spatial/Temporal 特殊化＋K$ ユニフォーム F32 重み読み出しの `InputEmbed`、LDS タイル化 `dot4add_i8packed` 3×3 畳み込み、および 1×1+pool/fe 融合カーネルによる高速 SM 6.6 互換パス（`--backend auto|linalg|fallback`、スカラ Fallback と 100% bit-exact）。
 4. **マルチスケール後処理 & バリア最適化**
    - **InputPyramid** (`shaders/input_pyramid.hlsl`): Spatial / Temporal 分離 DXIL、単一 `[16,16,1]` ディスパッチで L0〜L4 をパック FP16×4（8 B/px）出力。Temporal 版は 3×3 リサンプル用 `InColor` を LDS (`gsSrc`) へ協調ロード。
    - **OutputFilter** (`shaders/output_filter.hlsl`): `OUTPUT_K=5` / `3` 特殊化、`gsFine`/`gsCoarse` LDS、インプレース Softmax、K=3 未使用 `fw1` ロード撤廃、パック FP16×4 履歴書出。
@@ -55,14 +55,34 @@ OIDN 3 の全パイプライン（前処理・量子化 KPU-Net 推論・マル�
 
 ### 単体デノイザー CLI (`oidn3_dx12_cli`)
 
-| テストケース | バックエンド | 初期実装 (1×1 RowMajor) | 最新最適化 | 倍率 | 品質 |
-|---|---|---:|---:|---|---|
-| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg (Wave32 + Thread F16)` | 31.95 ms | **4.41 ms** (Boost `min 4.39 ms` / 2.2 GHz `5.89 ms`) | **7.2×** (vs DP4A **15.3×**, vs Scalar **31.1×**) | PSNR **43.19 dB** (`--no-thread-mulopt-f16` で bit-exact) |
-| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg (Wave32 + Thread F16)` | 76.52 ms | **8.21 ms** (Boost `min`) / **11.23 ms** (2.2 GHz `median`) | **9.3×** (vs DP4A **17.0×**) | PSNR **44.68 dB** (`--no-thread-mulopt-f16` で bit-exact) |
-| **Temporal 1.5× (`1280×720→1920×1080`)** | `SM6.10 LinAlg (Wave32 + Thread F16)` | — | **8.88 ms** (Boost `min`) / **12.36 ms** (2.2 GHz `median`) | — | `--no-thread-mulopt-f16` で bit-exact |
-| **Temporal 2× (`960×540→1920×1080`)** | `SM6.10 LinAlg (Wave32 + Thread F16)` | — | **12.11 ms** (2.2 GHz `min`, Boost ~8.9 ms) | — | `--no-thread-mulopt-f16` で bit-exact |
-| **Spatial 1024×1024** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | 136.96 ms (Scalar) | **67.64 ms** (`dot4add_i8packed`) | **2.02×** | スカラ Fallback と bit-exact |
-| **Spatial 1920×1080** (`rtvsd`) | `SM6.6 Fallback (INT8 DP4A)` | — | **139.44 ms** (`dot4add_i8packed`) | — | vs LinAlg **66.03 dB** |
+| テストケース | バックエンド | GPU 時間 | 品質 |
+|---|---|---:|---|
+| **Spatial 1024×1024** (`rtvsd`) | `SM6.10 LinAlg` | **4.39 ms** (`min`) / 5.89 ms (2.2 GHz) | PSNR **43.19 dB** |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.10 LinAlg` | **8.21 ms** (`min`) / 11.23 ms (2.2 GHz) | PSNR **44.68 dB** |
+| **Temporal 1.5× (`1280×720→1920×1080`)** | `SM6.10 LinAlg` | **8.88 ms** (`min`) / 12.36 ms (2.2 GHz) | `--no-thread-mulopt-f16` で bit-exact |
+| **Temporal 2× (`960×540→1920×1080`)** | `SM6.10 LinAlg` | **~8.9 ms** (Boost) / 12.11 ms (2.2 GHz) | `--no-thread-mulopt-f16` で bit-exact |
+| **Spatial 1024×1024** (`rtvsd`) | `SM6.6 Fallback` | **10.80 ms** (`min`) / 11.63 ms (`median`) | スカラ版と bit-exact |
+| **Spatial 1920×1080** (`rtvsd`) | `SM6.6 Fallback` | **23.22 ms** (`min`) / 27.42 ms (`median`) | スカラ版と bit-exact |
+| **Temporal 2× (`640×360→1280×720`)** | `SM6.6 Fallback` | **11.26 ms** (`min`) / 11.32 ms (`median`) | スカラ版と bit-exact |
+
+<details>
+<summary><strong>性能改善の履歴 (Optimization History)</strong></summary>
+
+#### SM 6.10 LinearAlgebra
+| 段階 | Spatial 1024² | Spatial 1080p | 主な最適化 |
+|---|---:|---:|---|
+| 初期実装 | 31.95 ms | 76.52 ms | 1×1 RowMajor ベースライン |
+| 最新 | **4.39 ms** (**7.3×**) | **8.21 ms** (**9.3×**) | Wave32 K-Sliced 重み、8×16 conv3x3 + 静的 `IC`/`OC`、2 バッファ融合 1×1 LDS、Thread スコープ `MulOptimal` F16 `InputEmbed` |
+
+#### SM 6.6 Fallback
+| 段階 | Spatial 1024² | Spatial 1080p | Temporal 2× (720p 出力) | 主な最適化 |
+|---|---:|---:|---:|---|
+| スカラ初期版 | 136.96 ms | — | — | SM 6.6 スカラ畳み込み |
+| DP4A 初期版 | 67.64 ms | 139.44 ms | 67.35 ms | `dot4add_i8packed` による INT8 畳み込み |
+| LDS + 1×1 融合 (PR #1) | 19.16 ms | 41.66 ms | 23.89 ms | 3×3 LDS タイル化 & 1×1+pool/fe 融合 |
+| `InputEmbed` 最適化 | **10.80 ms** (**12.7×**) | **23.22 ms** (**6.0×**) | **11.26 ms** (**6.0×**) | Spatial/Temporal 特殊化、K$ ユニフォーム F32 重み、4 KB `gsPack` `Store4` |
+
+</details>
 
 ### リアルタイム RayQuery サンプル (`oidn3_dx12_sample`, ゼロコピー GPU, Bounded VNDF + HDR IBL MIS)
 
@@ -84,7 +104,7 @@ OIDN 3 の全パイプライン（前処理・量子化 KPU-Net 推論・マル�
 # 1. 依存パッケージを取得 (OIDN 3 oidn3 ブランチ＆重み, Agility SDK 1.621.0, DXC 1.10, WARP 1.0.23)
 .\scripts\setup_deps.ps1
 
-# 2. CMake 構成・ビルド（全 38 シェーダ + ライブラリ + CLI + RayQuery サンプル）
+# 2. CMake 構成・ビルド（全 44 シェーダ + ライブラリ + CLI + RayQuery サンプル）
 cmake -B build -A x64
 cmake --build build --config Release
 ```
