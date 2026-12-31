@@ -15,7 +15,7 @@ Intel® Open Image Denoise 3 ([`RenderKit/oidn` `oidn3` branch](https://github.c
 
 ## リアルタイム RayQuery パストレーシングサンプル (`sample/`)
 
-[`sample/`](sample/README.md)（`oidn3_dx12_sample`）では、単一の `ID3D12Device` / `ID3D12CommandQueue` / `ID3D12GraphicsCommandList` 上でリアルタイム・パストレーシングからゼロコピー GPU デノイズ、トーンマップ表示までを 1 フレーム完結で実行します。
+[`sample/`](sample/README.ja.md)（`oidn3_dx12_sample`）では、単一の `ID3D12Device` / `ID3D12CommandQueue` / `ID3D12GraphicsCommandList` 上でリアルタイム・パストレーシングからゼロコピー GPU デノイズ、トーンマップ表示までを 1 フレーム完結で実行します。
 
 - **1-Dispatch DXR 1.1 `RayQuery` パストレーサー (`sample/shaders/pathtrace_rayquery.hlsl`)**:
   - 1 回の Compute Dispatch で HDR ノイズ付きライティングと OIDN 3 に必要な全 G-Buffer（`Color`, `Albedo`, `SpecAlbedo`, `Normal`, `Roughness`, `Depth`, 2.5D 後方 `Motion` ベクトル）を一括出力。
