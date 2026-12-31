@@ -186,43 +186,6 @@ std::vector<int8_t> repackWeight3x3I8(const TzaTensor& w, int ocPadded) {
   return dst;
 }
 
-uint8_t floatToFp8E4M3FN(float v) {
-  const uint8_t sign = (v < 0.0f) ? 0x80u : 0u;
-  const float a = std::fabs(v);
-  if (a >= 448.0f) return static_cast<uint8_t>(sign | 0x7Eu);
-  if (a == 0.0f) return sign;
-  int best = 0;
-  float bestDiff = a;
-  for (int c = 1; c <= 0x7E; ++c) {
-    const int e = (c >> 3) & 0xF;
-    const int m = c & 0x7;
-    const float val = (e == 0) ? std::ldexp(static_cast<float>(m), -9)
-                               : std::ldexp(static_cast<float>(8 + m), e - 10);
-    const float d = std::fabs(a - val);
-    if (d < bestDiff || (d == bestDiff && (c & 1) == 0)) {
-      bestDiff = d;
-      best = c;
-    }
-  }
-  return static_cast<uint8_t>(sign | best);
-}
-
-std::vector<uint8_t> repackWeight1x1Fp8(const TzaTensor& w, int ocPadded) {
-  auto i8 = repackWeight1x1I8(w, ocPadded);
-  std::vector<uint8_t> fp8(i8.size());
-  for (size_t i = 0; i < i8.size(); ++i)
-    fp8[i] = floatToFp8E4M3FN(static_cast<float>(i8[i]));
-  return fp8;
-}
-
-std::vector<uint8_t> repackWeight3x3Fp8(const TzaTensor& w, int ocPadded) {
-  auto i8 = repackWeight3x3I8(w, ocPadded);
-  std::vector<uint8_t> fp8(i8.size());
-  for (size_t i = 0; i < i8.size(); ++i)
-    fp8[i] = floatToFp8E4M3FN(static_cast<float>(i8[i]));
-  return fp8;
-}
-
 std::vector<float> padFloat1D(const TzaTensor& t, int cPadded) {
   if (t.dtype != TensorDType::Float32 || t.dims.size() != 1)
     throw std::runtime_error("Expected 1D F32 tensor: " + t.name);

@@ -1,6 +1,6 @@
 // OIDN 3 Pointwise 1x1 Quantized Convolution using DX12 SM 6.10 LinearAlgebra (dx::linalg::Matrix)
 // Modes:
-//   mode == 0: expd_conv / plain 1x1 -> scale/bias -> rnde -> clamp[0..255] -> U8/FP8 HWC
+//   mode == 0: expd_conv / plain 1x1 -> scale/bias -> rnde -> clamp[0..255] -> U8 HWC
 //   mode == 1: proj_conv + residual (adds Res[p, oc] * resScale before rnde + clamp[0..255])
 //   mode == 2: fe_conv -> scale/bias -> E3M4 float8 -> 2x2 pixel_shuffle into [2H][2W][featCPadded]
 //
@@ -30,9 +30,9 @@ cbuffer Conv1x1CB : register(b0) {
     float resScale;   // for mode 1
 };
 
-ByteAddressBuffer       InSrc    : register(t0); // [H][W][IC] U8/FP8 HWC (+64 padding pixels)
-ByteAddressBuffer       InRes    : register(t1); // [H][W][OC] U8/FP8 HWC (mode 1 only)
-ByteAddressBuffer       Weights  : register(t2); // [OCPadded][IC] I8/FP8 ColMajor
+ByteAddressBuffer       InSrc    : register(t0); // [H][W][IC] U8 HWC (+64 padding pixels)
+ByteAddressBuffer       InRes    : register(t1); // [H][W][OC] U8 HWC (mode 1 only)
+ByteAddressBuffer       Weights  : register(t2); // [OCPadded][IC] I8 ColMajor
 StructuredBuffer<float> ScaleBuf : register(t3); // [OCPadded]
 StructuredBuffer<float> BiasBuf  : register(t4); // [OCPadded]
 
@@ -60,11 +60,7 @@ groupshared uint gsA[64 * 4]; // 64 pixels x 16 bytes = 256 uints (1024 bytes)
 groupshared uint gsA[64 * 4]; // 64 pixels x 16 bytes = 256 uints (1024 bytes)
 #endif
 
-#if defined(USE_FP8)
-groupshared float gsC[C1X1_WAVES * 256];
-#else
-groupshared int   gsC[C1X1_WAVES * 256];
-#endif
+groupshared int gsC[C1X1_WAVES * 256];
 
 #if CONV1X1_MODE == 2
 // Staging buffer for 2x2 pixel-shuffle coalesced global stores:
@@ -91,21 +87,12 @@ void emitTile16x16(uint pTile, uint oc0, uint totalPixels, uint cIdxBase, uint l
                     float4 v4 = float4(gsC[baseIdx + 0u], gsC[baseIdx + 1u], gsC[baseIdx + 2u], gsC[baseIdx + 3u]) * sc + bi;
 #if CONV1X1_MODE == 1
                     uint resWord = InRes.Load(pIdx * OC + oBase);
-  #if defined(USE_FP8)
-                    float4 rf = Convert<ComponentType::F32, ComponentType::F8_E4M3FN>(vector<uint, 1>(resWord)).Data;
-                    v4 += rf * resScale;
-  #else
                     float4 rf = float4(resWord & 0xFFu, (resWord >> 8) & 0xFFu,
                                        (resWord >> 16) & 0xFFu, (resWord >> 24) & 0xFFu);
                     v4 += rf * resScale;
-  #endif
 #endif
-#if defined(USE_FP8)
-                    uint packed = Convert<ComponentType::F8_E4M3FN, ComponentType::F32>(clamp(v4, 0.0f, 255.0f)).Data.x;
-#else
                     uint4 q4 = uint4(clamp(round(v4), 0.0f, 255.0f));
                     uint packed = q4.x | (q4.y << 8) | (q4.z << 16) | (q4.w << 24);
-#endif
                     OutDst.Store(pIdx * OC + oBase, packed);
                 }
             }
@@ -131,21 +118,12 @@ void emitTile16x16(uint pTile, uint oc0, uint totalPixels, uint cIdxBase, uint l
                     float4 v4 = float4(gsC[baseIdx + 0u], gsC[baseIdx + 1u], gsC[baseIdx + 2u], gsC[baseIdx + 3u]) * sc + bi;
                     if (mode == 1u) {
                         uint resWord = InRes.Load(pIdx * OC + oBase);
-#if defined(USE_FP8)
-                        float4 rf = Convert<ComponentType::F32, ComponentType::F8_E4M3FN>(vector<uint, 1>(resWord)).Data;
-                        v4 += rf * resScale;
-#else
                         float4 rf = float4(resWord & 0xFFu, (resWord >> 8) & 0xFFu,
                                            (resWord >> 16) & 0xFFu, (resWord >> 24) & 0xFFu);
                         v4 += rf * resScale;
-#endif
                     }
-#if defined(USE_FP8)
-                    uint packed = Convert<ComponentType::F8_E4M3FN, ComponentType::F32>(clamp(v4, 0.0f, 255.0f)).Data.x;
-#else
                     uint4 q4 = uint4(clamp(round(v4), 0.0f, 255.0f));
                     uint packed = q4.x | (q4.y << 8) | (q4.z << 16) | (q4.w << 24);
-#endif
                     OutDst.Store(pIdx * OC + oBase, packed);
                 }
             }
@@ -231,21 +209,12 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     uint ocBase  = ocGroup + ocHalf * 64u;
 #endif
 
-#if defined(USE_FP8)
-    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc0[C1X1_K_TILES];
-    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc1[C1X1_K_TILES];
-    [unroll] for (uint k = 0u; k < C1X1_K_TILES; ++k) {
-        acc0[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0.0f);
-        acc1[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0.0f);
-    }
-#else
     Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc0[C1X1_K_TILES];
     Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc1[C1X1_K_TILES];
     [unroll] for (uint k = 0u; k < C1X1_K_TILES; ++k) {
         acc0[k] = Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0);
         acc1[k] = Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0);
     }
-#endif
 
     for (uint ic0 = 0u; ic0 < IC; ic0 += 16u) {
 #if CONV1X1_MODE == 2
@@ -287,27 +256,16 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 #endif
         GroupMemoryBarrierWithGroupSync();
 
-#if defined(USE_FP8)
-        auto matA0 = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::A, MatrixScope::Wave>::Load(
-            gsA, aOff0, 16u, MatrixLayout::RowMajor);
-        auto matA1 = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::A, MatrixScope::Wave>::Load(
-            gsA, aOff1, 16u, MatrixLayout::RowMajor);
-#else
         auto matA0 = Matrix<ComponentType::U8, 16, 16, MatrixUse::A, MatrixScope::Wave>::Load(
             gsA, aOff0, 16u, MatrixLayout::RowMajor);
         auto matA1 = Matrix<ComponentType::U8, 16, 16, MatrixUse::A, MatrixScope::Wave>::Load(
             gsA, aOff1, 16u, MatrixLayout::RowMajor);
-#endif
+        uint sliceBase = (ic0 >> 4) * OCPadded * 16u;
         [unroll]
         for (uint k = 0u; k < C1X1_K_TILES; ++k) {
             uint ocSafe = min(ocBase + k * 16u, OCPadded - 16u);
-#if defined(USE_FP8)
-            auto matB = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::B, MatrixScope::Wave>::Load<16>(
-                Weights, ocSafe * IC + ic0, IC, MatrixLayout::ColMajor);
-#else
             auto matB = Matrix<ComponentType::I8, 16, 16, MatrixUse::B, MatrixScope::Wave>::Load<16>(
-                Weights, ocSafe * IC + ic0, IC, MatrixLayout::ColMajor);
-#endif
+                Weights, sliceBase + ocSafe * 16u, 16u, MatrixLayout::ColMajor);
             acc0[k].MultiplyAccumulate(matA0, matB);
             acc1[k].MultiplyAccumulate(matA1, matB);
         }
@@ -420,11 +378,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 #else // ThreadGroup scope (e.g. WARP 1.0.23)
 
 groupshared uint gsA[16 * 4];
-#if defined(USE_FP8)
-groupshared float gsC[16 * 16];
-#else
-groupshared int   gsC[16 * 16];
-#endif
+groupshared int  gsC[16 * 16];
 
 [numthreads(32, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
@@ -433,11 +387,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     uint totalPixels = H * W;
     if (p0 >= totalPixels || oc0 >= OCPadded) return;
 
-#if defined(USE_FP8)
-    auto acc = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, MatrixScope::ThreadGroup>::Splat(0.0f);
-#else
     auto acc = Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::ThreadGroup>::Splat(0);
-#endif
 
     uint ic0 = 0u;
     do {
@@ -449,17 +399,10 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         }
         GroupMemoryBarrierWithGroupSync();
 
-#if defined(USE_FP8)
-        auto matA = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::A, MatrixScope::ThreadGroup>::Load(
-            gsA, 0u, 16u, MatrixLayout::RowMajor);
-        auto matB = Matrix<ComponentType::F8_E4M3FN, 16, 16, MatrixUse::B, MatrixScope::ThreadGroup>::Load<16>(
-            Weights, oc0 * IC + ic0, IC, MatrixLayout::ColMajor);
-#else
         auto matA = Matrix<ComponentType::U8, 16, 16, MatrixUse::A, MatrixScope::ThreadGroup>::Load(
             gsA, 0u, 16u, MatrixLayout::RowMajor);
         auto matB = Matrix<ComponentType::I8, 16, 16, MatrixUse::B, MatrixScope::ThreadGroup>::Load<16>(
-            Weights, oc0 * IC + ic0, IC, MatrixLayout::ColMajor);
-#endif
+            Weights, ((ic0 >> 4) * OCPadded + oc0) * 16u, 16u, MatrixLayout::ColMajor);
         acc.MultiplyAccumulate(matA, matB);
         GroupMemoryBarrierWithGroupSync();
         ic0 += 16u;
@@ -476,19 +419,6 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             uint oBase = oc0 + dw * 4u;
             if (pIdx < totalPixels && oBase < OC) {
                 uint resWord = (mode == 1u) ? InRes.Load(pIdx * OC + oBase) : 0u;
-#if defined(USE_FP8)
-                uint cBase = dw * 4u;
-                float4 v4;
-                v4.x = gsC[p * 16u + cBase + 0u] * ScaleBuf[oBase + 0u] + BiasBuf[oBase + 0u];
-                v4.y = gsC[p * 16u + cBase + 1u] * ScaleBuf[oBase + 1u] + BiasBuf[oBase + 1u];
-                v4.z = gsC[p * 16u + cBase + 2u] * ScaleBuf[oBase + 2u] + BiasBuf[oBase + 2u];
-                v4.w = gsC[p * 16u + cBase + 3u] * ScaleBuf[oBase + 3u] + BiasBuf[oBase + 3u];
-                if (mode == 1u) {
-                    float4 rf = Convert<ComponentType::F32, ComponentType::F8_E4M3FN>(vector<uint, 1>(resWord)).Data;
-                    v4 += rf * resScale;
-                }
-                uint packed = Convert<ComponentType::F8_E4M3FN, ComponentType::F32>(clamp(v4, 0.0f, 255.0f)).Data.x;
-#else
                 uint packed = 0u;
                 [unroll]
                 for (uint b = 0u; b < 4u; ++b) {
@@ -501,7 +431,6 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                     uint q = uint(clamp(round(v), 0.0f, 255.0f));
                     packed |= (q << (b * 8u));
                 }
-#endif
                 OutDst.Store(pIdx * OC + oBase, packed);
             }
         }

@@ -1,9 +1,9 @@
-// OIDN 3 InputPyramid (SM 6.6)
-// cs_level0: Builds level 0 (tileH x tileW) in FP16 precision (stored as float4 rounded to half).
-//   Spatial:  sanitizes color [0, HLF_MAX] and replicates image borders into padding.
-//   Temporal: 3x3 learned softmax resample of sanitized color + blend with warpedPrevOutput,
-//             and updates historyHidden using shared history gate.
-// cs_downsample: 2x2 average pool (FP32 sum * 0.25 -> FP16) for levels 1..4.
+// OIDN 3 Single-Pass Multi-Scale InputPyramid (SM 6.6)
+// Builds ALL 5 pyramid levels (L0..L4) in ONE compute dispatch [numthreads(16,16,1)]!
+// Each 16x16 workgroup produces:
+//   16x16 of L0, 8x8 of L1, 4x4 of L2, 2x2 of L3, 1x1 of L4 via 4 KB LDS reduction,
+//   eliminating 4 dispatches, 4 UAV barriers, and ~44.5 MB of intermediate VRAM reads at 1080p!
+//   Bit-exact with OIDN 3 FP16 round-to-half at every pyramid level.
 #include "common.hlsli"
 
 cbuffer PyramidCB : register(b0) {
@@ -11,13 +11,13 @@ cbuffer PyramidCB : register(b0) {
     uint imgH;        // logical output height
     uint srcW;        // input color width (== imgW for spatial)
     uint srcH;        // input color height
-    uint tileW;       // padded level 0 width
-    uint tileH;       // padded level 0 height
+    uint tileW;       // padded level 0 width (multiple of 32)
+    uint tileH;       // padded level 0 height (multiple of 32)
     uint imgC;        // 1..4
     uint temporal;    // 0 = spatial, 1 = temporal
     uint featCPadded; // dec0 feature stride in bytes (32 for temporal)
-    uint dstW;        // for cs_downsample
-    uint dstH;        // for cs_downsample
+    uint dstW;        // unused in fused path
+    uint dstH;        // unused in fused path
     float accumScale;
     float jitterX;
     float jitterY;
@@ -29,10 +29,16 @@ StructuredBuffer<float>  InColor       : register(t0);
 ByteAddressBuffer        InDec0Feat    : register(t1); // [tileH][tileW][featCPadded] E3M4 bytes
 StructuredBuffer<float4> InWarpedPrev  : register(t2); // [imgH][imgW]
 StructuredBuffer<float4> InWarpedHid   : register(t3); // [imgH][imgW]
-StructuredBuffer<float4> InFineLevel   : register(t4); // for cs_downsample
 
-RWStructuredBuffer<float4> OutLevel      : register(u0);
-RWStructuredBuffer<float4> OutHistHidden : register(u1);
+RWStructuredBuffer<float4> OutPyr0       : register(u0); // [tileH][tileW]
+RWStructuredBuffer<float4> OutPyr1       : register(u1); // [tileH/2][tileW/2]
+RWStructuredBuffer<float4> OutPyr2       : register(u2); // [tileH/4][tileW/4]
+RWStructuredBuffer<float4> OutPyr3       : register(u3); // [tileH/8][tileW/8]
+RWStructuredBuffer<float4> OutPyr4       : register(u4); // [tileH/16][tileW/16]
+RWStructuredBuffer<float4> OutHistHidden : register(u5); // [imgH][imgW] (temporal)
+
+groupshared float4 gsPyrA[16 * 16]; // 4 KB LDS (L0 -> L2)
+groupshared float4 gsPyrB[8 * 8];   // 1 KB LDS (L1 -> L3) ping-pong avoids cross-wave data race!
 
 float4 loadSanitizedColor(int h, int w) {
     int ch = clamp(h, 0, int(srcH) - 1);
@@ -46,101 +52,149 @@ float4 loadSanitizedColor(int h, int w) {
     return c;
 }
 
-float loadFeatE3M4(uint h, uint w, uint ch) {
-    uint byteOff = (h * tileW + w) * featCPadded + ch;
-    uint word = InDec0Feat.Load(byteOff & ~3u);
-    uint b = (word >> ((byteOff & 3u) * 8u)) & 0xFFu;
+float4 roundToHalf4(float4 v) {
+    return float4(roundToHalf(v.x), roundToHalf(v.y), roundToHalf(v.z), roundToHalf(v.w));
+}
+
+float unpackE3M4From5Words(uint w3, uint4 w4_7, uint ch) {
+    // ch is in [14..29]: word 3 holds ch 12..15, w4_7.xyzw hold ch 16..31
+    uint word = (ch < 16u) ? w3 : ((ch < 20u) ? w4_7.x : ((ch < 24u) ? w4_7.y : ((ch < 28u) ? w4_7.z : w4_7.w)));
+    uint b = (word >> ((ch & 3u) * 8u)) & 0xFFu;
     return e3m4ByteToFloat(b);
 }
 
-[numthreads(8, 8, 1)]
-void cs_level0(uint3 dtid : SV_DispatchThreadID) {
+[numthreads(16, 16, 1)]
+void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
     uint w = dtid.x;
     uint h = dtid.y;
-    if (w >= tileW || h >= tileH) return;
+    uint lx = gtid.x;
+    uint ly = gtid.y;
 
-    uint hClamp = min(h, imgH - 1u);
-    uint wClamp = min(w, imgW - 1u);
+    float4 l0Val = float4(0, 0, 0, 0);
+    if (w < tileW && h < tileH) {
+        uint hClamp = min(h, imgH - 1u);
+        uint wClamp = min(w, imgW - 1u);
 
-    float4 outVal;
-    if (temporal == 0u) {
-        outVal = loadSanitizedColor(int(hClamp), int(wClamp));
-    } else {
-        // Temporal group B starts at channel 14 in dec0 features:
-        //   14..17: hidden (4)
-        //   18:     hiddenBlend (1)
-        //   19:     histGate (1)
-        //   20..28: resample (9)
-        //   29:     histWeight (1)
-        static const uint groupB = 14u;
-        float histGate = oidnSigmoid(loadFeatE3M4(hClamp, wClamp, groupB + 5u));
+        float4 outVal;
+        if (temporal == 0u) {
+            outVal = loadSanitizedColor(int(hClamp), int(wClamp));
+        } else {
+            // Load channels 12..31 in just 2 loads (1 scalar + 1 Load4) instead of 17 separate loads!
+            uint featBase = (hClamp * tileW + wClamp) * featCPadded;
+            uint  w3   = InDec0Feat.Load(featBase + 12u);
+            uint4 w4_7 = InDec0Feat.Load4(featBase + 16u);
 
-        // Update recurrent hidden state for pixels inside logical image
-        if (h < imgH && w < imgW) {
-            float4 hNew;
-            hNew.x = oidnSigmoid(loadFeatE3M4(h, w, groupB + 0u));
-            hNew.y = oidnSigmoid(loadFeatE3M4(h, w, groupB + 1u));
-            hNew.z = oidnSigmoid(loadFeatE3M4(h, w, groupB + 2u));
-            hNew.w = oidnSigmoid(loadFeatE3M4(h, w, groupB + 3u));
-            float hBlend = oidnSigmoid(loadFeatE3M4(h, w, groupB + 4u)) * histGate * accumScale;
-            float4 hPrev = InWarpedHid[h * imgW + w];
-            float4 hVal = hNew + hBlend * (hPrev - hNew);
-            OutHistHidden[h * imgW + w] = float4(
-                roundToHalf(hVal.x), roundToHalf(hVal.y), roundToHalf(hVal.z), roundToHalf(hVal.w));
-        }
+            // Temporal group B starts at channel 14:
+            //   14..17: hidden (4), 18: hiddenBlend, 19: histGate, 20..28: resample (9), 29: histWeight
+            float histGate = oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 19u));
 
-        // 3x3 learned softmax resample of sanitized color
-        float logits[9];
-        float maxL = -1e30f;
-        [unroll]
-        for (uint k = 0u; k < 9u; ++k) {
-            logits[k] = loadFeatE3M4(hClamp, wClamp, groupB + 6u + k);
-            maxL = max(maxL, logits[k]);
-        }
-        float weights[9];
-        float sumW = 0.0f;
-        [unroll]
-        for (uint k = 0u; k < 9u; ++k) {
-            weights[k] = exp(logits[k] - maxL);
-            sumW += weights[k];
-        }
-        float invSum = 1.0f / sumW;
-
-        int hSrc0 = int(floor((float(hClamp) + 0.5f) * invScaleY + jitterY));
-        int wSrc0 = int(floor((float(wClamp) + 0.5f) * invScaleX + jitterX));
-
-        float4 resampled = float4(0, 0, 0, 0);
-        [unroll]
-        for (int kh = 0; kh < 3; ++kh) {
-            [unroll]
-            for (int kw = 0; kw < 3; ++kw) {
-                float4 tap = loadSanitizedColor(hSrc0 + kh - 1, wSrc0 + kw - 1);
-                resampled += tap * (weights[uint(kh * 3 + kw)] * invSum);
+            if (h < imgH && w < imgW) {
+                float4 hNew = float4(
+                    oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 14u)),
+                    oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 15u)),
+                    oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 16u)),
+                    oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 17u)));
+                float hBlend = oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 18u)) * histGate * accumScale;
+                float4 hPrev = InWarpedHid[h * imgW + w];
+                OutHistHidden[h * imgW + w] = roundToHalf4(hNew + hBlend * (hPrev - hNew));
             }
+
+            float logits[9];
+            float maxL = -1e30f;
+            [unroll]
+            for (uint k = 0u; k < 9u; ++k) {
+                logits[k] = unpackE3M4From5Words(w3, w4_7, 20u + k);
+                maxL = max(maxL, logits[k]);
+            }
+            float sumW = 0.0f;
+            [unroll]
+            for (uint k = 0u; k < 9u; ++k) {
+                logits[k] = exp(logits[k] - maxL);
+                sumW += logits[k];
+            }
+            float invSum = 1.0f / sumW;
+
+            int hSrc0 = int(floor((float(hClamp) + 0.5f) * invScaleY + jitterY));
+            int wSrc0 = int(floor((float(wClamp) + 0.5f) * invScaleX + jitterX));
+
+            float4 resampled = float4(0, 0, 0, 0);
+            [unroll]
+            for (int kh = 0; kh < 3; ++kh) {
+                [unroll]
+                for (int kw = 0; kw < 3; ++kw) {
+                    float4 tap = loadSanitizedColor(hSrc0 + kh - 1, wSrc0 + kw - 1);
+                    resampled += tap * (logits[uint(kh * 3 + kw)] * invSum);
+                }
+            }
+
+            float histWeight = oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 29u)) * histGate * accumScale;
+            float4 prevOut = InWarpedPrev[hClamp * imgW + wClamp];
+            outVal = resampled + histWeight * (prevOut - resampled);
         }
 
-        float histWeight = oidnSigmoid(loadFeatE3M4(hClamp, wClamp, groupB + 15u)) * histGate * accumScale;
-        float4 prevOut = InWarpedPrev[hClamp * imgW + wClamp];
-        outVal = resampled + histWeight * (prevOut - resampled);
+        l0Val = roundToHalf4(outVal);
+        OutPyr0[h * tileW + w] = l0Val;
     }
 
-    OutLevel[h * tileW + w] = float4(
-        roundToHalf(outVal.x), roundToHalf(outVal.y), roundToHalf(outVal.z), roundToHalf(outVal.w));
-}
+    gsPyrA[ly * 16u + lx] = l0Val;
+    GroupMemoryBarrierWithGroupSync();
 
-[numthreads(8, 8, 1)]
-void cs_downsample(uint3 dtid : SV_DispatchThreadID) {
-    uint w = dtid.x;
-    uint h = dtid.y;
-    if (w >= dstW || h >= dstH) return;
+    // Level 1: 8x8 (reads gsPyrA -> writes gsPyrB)
+    if (lx < 8u && ly < 8u) {
+        float4 avg = (gsPyrA[(ly * 2u + 0u) * 16u + (lx * 2u + 0u)] +
+                      gsPyrA[(ly * 2u + 0u) * 16u + (lx * 2u + 1u)] +
+                      gsPyrA[(ly * 2u + 1u) * 16u + (lx * 2u + 0u)] +
+                      gsPyrA[(ly * 2u + 1u) * 16u + (lx * 2u + 1u)]) * 0.25f;
+        float4 v1 = roundToHalf4(avg);
+        uint w1 = gid.x * 8u + lx;
+        uint h1 = gid.y * 8u + ly;
+        uint tw1 = tileW >> 1;
+        uint th1 = tileH >> 1;
+        if (w1 < tw1 && h1 < th1) OutPyr1[h1 * tw1 + w1] = v1;
+        gsPyrB[ly * 8u + lx] = v1;
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-    uint fineW = dstW * 2u;
-    float4 c00 = InFineLevel[(h * 2u + 0u) * fineW + (w * 2u + 0u)];
-    float4 c01 = InFineLevel[(h * 2u + 0u) * fineW + (w * 2u + 1u)];
-    float4 c10 = InFineLevel[(h * 2u + 1u) * fineW + (w * 2u + 0u)];
-    float4 c11 = InFineLevel[(h * 2u + 1u) * fineW + (w * 2u + 1u)];
-    float4 avg = (c00 + c01 + c10 + c11) * 0.25f;
+    // Level 2: 4x4 (reads gsPyrB -> writes gsPyrA)
+    if (lx < 4u && ly < 4u) {
+        float4 avg = (gsPyrB[(ly * 2u + 0u) * 8u + (lx * 2u + 0u)] +
+                      gsPyrB[(ly * 2u + 0u) * 8u + (lx * 2u + 1u)] +
+                      gsPyrB[(ly * 2u + 1u) * 8u + (lx * 2u + 0u)] +
+                      gsPyrB[(ly * 2u + 1u) * 8u + (lx * 2u + 1u)]) * 0.25f;
+        float4 v2 = roundToHalf4(avg);
+        uint w2 = gid.x * 4u + lx;
+        uint h2 = gid.y * 4u + ly;
+        uint tw2 = tileW >> 2;
+        uint th2 = tileH >> 2;
+        if (w2 < tw2 && h2 < th2) OutPyr2[h2 * tw2 + w2] = v2;
+        gsPyrA[ly * 4u + lx] = v2;
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-    OutLevel[h * dstW + w] = float4(
-        roundToHalf(avg.x), roundToHalf(avg.y), roundToHalf(avg.z), roundToHalf(avg.w));
+    // Level 3: 2x2 (reads gsPyrA -> writes gsPyrB)
+    if (lx < 2u && ly < 2u) {
+        float4 avg = (gsPyrA[(ly * 2u + 0u) * 4u + (lx * 2u + 0u)] +
+                      gsPyrA[(ly * 2u + 0u) * 4u + (lx * 2u + 1u)] +
+                      gsPyrA[(ly * 2u + 1u) * 4u + (lx * 2u + 0u)] +
+                      gsPyrA[(ly * 2u + 1u) * 4u + (lx * 2u + 1u)]) * 0.25f;
+        float4 v3 = roundToHalf4(avg);
+        uint w3 = gid.x * 2u + lx;
+        uint h3 = gid.y * 2u + ly;
+        uint tw3 = tileW >> 3;
+        uint th3 = tileH >> 3;
+        if (w3 < tw3 && h3 < th3) OutPyr3[h3 * tw3 + w3] = v3;
+        gsPyrB[ly * 2u + lx] = v3;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Level 4: 1x1 (reads gsPyrB)
+    if (lx == 0u && ly == 0u) {
+        float4 avg = (gsPyrB[0u] + gsPyrB[1u] + gsPyrB[2u] + gsPyrB[3u]) * 0.25f;
+        float4 v4 = roundToHalf4(avg);
+        uint w4 = gid.x;
+        uint h4 = gid.y;
+        uint tw4 = tileW >> 4;
+        uint th4 = tileH >> 4;
+        if (w4 < tw4 && h4 < th4) OutPyr4[h4 * tw4 + w4] = v4;
+    }
 }

@@ -50,7 +50,7 @@ void printUsage() {
     "  --out-height <N>            Output height (temporal upscaling up to 3x)\n"
     "  --exposure <val>            Fixed exposure (omit for OIDN 3 autoexposure)\n"
     "  --backend auto|linalg|fallback  Compute backend (default: auto)\n"
-    "  --precision int8|fp8        U-Net matrix precision (default: int8; fp8 uses E4M3FN)\n"
+    "  --no-fuse                   Disable 1x1+pool/fe kernel fusion (for A/B profiling)\n"
     "  --iters <N>                 Timed benchmark iterations after 1 warmup (default: 1)\n"
     "  --profile                   Print per-pass GPU timestamp breakdown\n"
     "  --pix-capture [out.wpix]    Programmatic PIX GPU capture of 1 inference pass\n"
@@ -311,14 +311,9 @@ int main(int argc, char** argv) {
         else if (v == "fallback") cfg.backend = BackendMode::Fallback;
         else throw std::runtime_error("Invalid --backend: " + v);
       }
-      else if (arg == "--precision") {
-        std::string v = next();
-        if (v == "int8") cfg.precision = PrecisionMode::Int8;
-        else if (v == "fp8") cfg.precision = PrecisionMode::Fp8;
-        else throw std::runtime_error("Invalid --precision: " + v);
-      }
       else if (arg == "--iters") benchIters = std::max(1, std::stoi(next()));
       else if (arg == "--profile") cfg.enableProfiling = true;
+      else if (arg == "--no-fuse") cfg.enableFusion = false;
       else if (arg == "--pix-capture") {
         pixCapture = true;
         if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -396,11 +391,8 @@ int main(int argc, char** argv) {
                 info.adapterName.c_str(), info.vendorId, info.deviceId, info.isWarp ? 1 : 0);
     const char* backendName = !info.usingLinAlg
                                   ? "SM6.6_Fallback(INT8)"
-                                  : (info.usingFp8
-                                         ? (info.usingWaveScope ? "SM6.10_dx::linalg::Matrix(Wave32,FP8_E4M3FN)"
-                                                                : "SM6.10_dx::linalg::Matrix(ThreadGroup,FP8_E4M3FN)")
-                                         : (info.usingWaveScope ? "SM6.10_dx::linalg::Matrix(Wave32,INT8)"
-                                                                : "SM6.10_dx::linalg::Matrix(ThreadGroup,INT8)"));
+                                  : (info.usingWaveScope ? "SM6.10_dx::linalg::Matrix(Wave32,INT8)"
+                                                         : "SM6.10_dx::linalg::Matrix(ThreadGroup,INT8)");
     std::printf("SM / LA : SM 6.%u | LinearAlgebraTier=0x%X | ActiveBackend=%s\n",
                 info.highestShaderModel & 0xFu, info.linearAlgebraTier, backendName);
     std::printf("Input   : %dx%dx%d -> Output: %dx%dx%d | Weights: %s\n",
@@ -450,15 +442,16 @@ int main(int argc, char** argv) {
       double totalPassMs = 0.0;
       for (const auto& pt : passes) totalPassMs += pt.gpuMs;
       std::printf("\n--- Per-Pass GPU Profile (sum=%.3f ms) ---\n", totalPassMs);
-      std::printf("%-22s %9s %7s\n", "Pass", "Time(ms)", "Share");
+      std::printf("%-26s %9s %7s\n", "Pass", "Time(ms)", "Share");
       for (const auto& pt : passes) {
         double pct = (totalPassMs > 0.0) ? (100.0 * pt.gpuMs / totalPassMs) : 0.0;
-        std::printf("%-22s %9.3f %6.1f%%\n", pt.name.c_str(), pt.gpuMs, pct);
+        std::printf("%-26s %9.3f %6.1f%%\n", pt.name.c_str(), pt.gpuMs, pct);
       }
       // Group summary by pass category
-      double tSpat = 0, tExpd = 0, tProj = 0, tFe = 0, tPool = 0, tEmbed = 0, tPost = 0, tOther = 0;
+      double tSpat = 0, tFused = 0, tExpd = 0, tProj = 0, tFe = 0, tPool = 0, tEmbed = 0, tPost = 0, tOther = 0;
       for (const auto& pt : passes) {
         if (pt.name.find(".spat_conv") != std::string::npos) tSpat += pt.gpuMs;
+        else if (pt.name.find(".fused_") != std::string::npos) tFused += pt.gpuMs;
         else if (pt.name.find(".expd_conv") != std::string::npos) tExpd += pt.gpuMs;
         else if (pt.name.find(".proj_conv") != std::string::npos) tProj += pt.gpuMs;
         else if (pt.name.find(".fe_conv") != std::string::npos) tFe += pt.gpuMs;
@@ -470,11 +463,16 @@ int main(int argc, char** argv) {
       auto pctOf = [&](double v) { return (totalPassMs > 0.0) ? (100.0 * v / totalPassMs) : 0.0; };
       std::printf("--- Category Breakdown ---\n");
       std::printf("  spat_conv (3x3) : %7.3f ms (%5.1f%%)\n", tSpat, pctOf(tSpat));
-      std::printf("  expd_conv (1x1) : %7.3f ms (%5.1f%%)\n", tExpd, pctOf(tExpd));
-      std::printf("  proj_conv (1x1) : %7.3f ms (%5.1f%%)\n", tProj, pctOf(tProj));
+      if (tFused > 0.0)
+        std::printf("  fused_1x1(+pool): %7.3f ms (%5.1f%%)\n", tFused, pctOf(tFused));
+      if (tExpd > 0.0)
+        std::printf("  expd_conv (1x1) : %7.3f ms (%5.1f%%)\n", tExpd, pctOf(tExpd));
+      if (tProj > 0.0)
+        std::printf("  proj_conv (1x1) : %7.3f ms (%5.1f%%)\n", tProj, pctOf(tProj));
       std::printf("  fe_conv   (1x1) : %7.3f ms (%5.1f%%)\n", tFe, pctOf(tFe));
       std::printf("  input_embed     : %7.3f ms (%5.1f%%)\n", tEmbed, pctOf(tEmbed));
-      std::printf("  maxpool2x2      : %7.3f ms (%5.1f%%)\n", tPool, pctOf(tPool));
+      if (tPool > 0.0)
+        std::printf("  maxpool2x2      : %7.3f ms (%5.1f%%)\n", tPool, pctOf(tPool));
       std::printf("  pyramid+outfilt : %7.3f ms (%5.1f%%)\n", tPost, pctOf(tPost));
       std::printf("  other (ae/dis)  : %7.3f ms (%5.1f%%)\n\n", tOther, pctOf(tOther));
     }

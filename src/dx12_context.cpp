@@ -110,11 +110,10 @@ void Dx12Context::init(const DeviceConfig& config) {
       (info_.highestShaderModel >= D3D_SHADER_MODEL_6_10) &&
       (info_.linearAlgebraTier >= D3D12_LINEAR_ALGEBRA_TIER_1_0);
 
-  // Check whether Wave32 (16,16,16) or ThreadGroup (16,16,16) is supported for requested precision
-  const bool wantFp8 = (config.precision == PrecisionMode::Fp8);
-  const auto matAType = wantFp8 ? D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E4M3FN : D3D12_LINEAR_ALGEBRA_DATATYPE_UINT8;
-  const auto matBType = wantFp8 ? D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E4M3FN : D3D12_LINEAR_ALGEBRA_DATATYPE_SINT8;
-  const auto accType  = wantFp8 ? D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32       : D3D12_LINEAR_ALGEBRA_DATATYPE_SINT32;
+  // Check whether Wave32 (16,16,16) or ThreadGroup (16,16,16) is supported for INT8 & FP16
+  constexpr auto matAType = D3D12_LINEAR_ALGEBRA_DATATYPE_UINT8;
+  constexpr auto matBType = D3D12_LINEAR_ALGEBRA_DATATYPE_SINT8;
+  constexpr auto accType  = D3D12_LINEAR_ALGEBRA_DATATYPE_SINT32;
 
   bool supportsWave32 = false;
   bool supportsThreadGroup = false;
@@ -153,29 +152,20 @@ void Dx12Context::init(const DeviceConfig& config) {
 
   const bool canUseLinAlg = hasLinAlg && (supportsWave32 || supportsThreadGroup);
 
-  if (wantFp8 && (config.backend == BackendMode::Fallback || !canUseLinAlg)) {
-    throw std::runtime_error(
-        "PrecisionMode::Fp8 requires SM 6.10 LinearAlgebra F8_E4M3FN support on adapter '" +
-        info_.adapterName + "'");
-  }
-
   if (config.backend == BackendMode::LinAlg) {
     if (!canUseLinAlg) {
       throw std::runtime_error(
           "BackendMode::LinAlg requested, but adapter '" + info_.adapterName +
-          "' does not support 16x16x16 Wave32 or ThreadGroup LinAlg for requested precision");
+          "' does not support 16x16x16 Wave32 or ThreadGroup LinAlg (U8xI8->I32, F16xF16->F32)");
     }
     info_.usingLinAlg = true;
     info_.usingWaveScope = supportsWave32;
-    info_.usingFp8 = wantFp8;
   } else if (config.backend == BackendMode::Fallback) {
     info_.usingLinAlg = false;
     info_.usingWaveScope = false;
-    info_.usingFp8 = false;
   } else {
     info_.usingLinAlg = canUseLinAlg;
     info_.usingWaveScope = supportsWave32;
-    info_.usingFp8 = wantFp8 && canUseLinAlg;
   }
 
   D3D12_COMMAND_QUEUE_DESC qd{};

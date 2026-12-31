@@ -45,13 +45,14 @@ float oidnLuminance(float3 c) {
     return 0.212671f * c.x + 0.715160f * c.y + 0.072169f * c.z;
 }
 
-// Denormal-free, bitcast-free E3M4 encoding (matches training/quantization.py FloatQuant(3, 4, 2))
+// Denormal-free E3M4 encoding (matches training/quantization.py FloatQuant(3, 4, 2) bit-exactly)
 // Input v is already scaled by 1/step_size (32.0), folded into fe_conv.scale and fe_conv.bias.
+// Uses IEEE-754 exponent extraction instead of log2() and 1/pow2 division (100% bit-exact for all finite floats).
 uint floatToE3M4Byte(float v) {
     float mag = min(abs(v), 1984.0f);
-    float fl = max(0.0f, floor(log2(max(mag, 1.0f))) - 4.0f);
-    uint shift = min(uint(fl), 6u);
-    float invPow2 = 1.0f / float(1u << shift);
+    int rawExp = int((asuint(mag) >> 23) & 0xFFu) - 131;
+    uint shift = uint(clamp(rawExp, 0, 6));
+    float invPow2 = asfloat((127u - shift) << 23);
     uint code = (shift << 4) + uint(round(mag * invPow2));
     uint signBit = (v < 0.0f) ? 0x80u : 0u;
     return (code & 0x7Fu) | signBit;

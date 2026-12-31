@@ -19,6 +19,7 @@ using namespace dx::linalg;
 #if defined(USE_WAVE_SCOPE)
   #define LINALG_SCOPE MatrixScope::Wave
   #define WAVE_SIZE_ATTR [WaveSize(32)]
+  // 1 wave [32] x 3.25 KB (gsIn/gsMid aliased + +8 half stride padding on gsMid + K-sliced F16 weights)
   #define EMBED_WAVES 1u
   #define EMBED_THREADS 32
   #define EMBED_BARRIER() GroupMemoryBarrier()
@@ -79,15 +80,16 @@ RWStructuredBuffer<float4> OutWarpedHid  : register(u2); // [imgH][imgW] F32(rou
 // Each wave processes a 2x8 full-res pixel patch = 16 pixels = 1x4 half-res (unshuffled) pixels.
 // Wave32 path uses 4 waves [numthreads(128,1,1)] -> 2x32 full-res = 1x16 half-res per WG,
 // sharing WeightA/WeightB in L0/L1 and writing 512B per wave via 128-bit Store4.
+// Alias gsIn (0.5/1 KB) and gsMid (16 x 72 halfs = 2.25 KB, +8 half pad kills 16-way bank conflicts!)
+// into a single gsWork buffer per wave, plus gsAcc (1 KB) -> only 3.25 KB/wave (13 KB for 4 waves)!
 #if EMBED_TEMPORAL == 0
   #define GS_IN_STRIDE 16u
 #else
   #define GS_IN_STRIDE 32u
 #endif
-groupshared float16_t gsIn[EMBED_WAVES * 16 * GS_IN_STRIDE];
-groupshared float16_t gsMid[EMBED_WAVES * 16 * 64];
-groupshared float     gsAcc[EMBED_WAVES * 16 * 16];
-groupshared uint      gsOutPacked[EMBED_WAVES * 4 * 32]; // 128 uints per wave
+#define GS_MID_STRIDE 72u
+groupshared float16_t gsWork[EMBED_WAVES * 16 * GS_MID_STRIDE]; // 2.25 KB/wave (holds gsIn then gsMid)
+groupshared float     gsAcc[EMBED_WAVES * 16 * 16];             // 1.0 KB/wave (also stages gsOutPacked via asfloat)
 
 float3 loadColor3(int h, int w) {
     uint base = (uint(h) * srcW + uint(w)) * imgC;
@@ -105,7 +107,7 @@ float3 loadRGB(StructuredBuffer<float> buf, int h, int w) {
 WAVE_SIZE_ATTR
 [numthreads(EMBED_THREADS, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
-#if defined(USE_WAVE_SCOPE) && (EMBED_WAVES > 1u)
+#if defined(USE_WAVE_SCOPE)
     uint waveId = gidx >> 5;
     uint lane   = gidx & 31u;
     uint wh0    = (gid.x * EMBED_WAVES + waveId) * 4u;
@@ -119,48 +121,46 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     uint halfW = tileW >> 1;
     if (hh >= halfH || wh0 >= halfW) return;
 
-    uint inWaveBase  = waveId * (16u * GS_IN_STRIDE);
-    uint midWaveBase = waveId * (16u * 64u);
-    uint accWaveBase = waveId * 256u;
-    uint outWaveBase = waveId * 128u;
+    uint workWaveBase = waveId * (16u * GS_MID_STRIDE);
+    uint accWaveBase  = waveId * 256u;
 
     float exposureScale = (useAutoExp != 0u) ? InAutoExp[0] : fixedExposure;
 
-    // 1. Assemble fe_input for 16 full-res pixels (2 rows x 8 cols) using lanes 0..15
+    // 1. Assemble fe_input for 16 full-res pixels (2 rows x 8 cols) into gsWork
     if (lane < 16u) {
         uint r = lane >> 3;        // 0 or 1
         uint c = lane & 7u;        // 0..7
         uint hDst = hh * 2u + r;
         uint wDst = wh0 * 2u + c;
-        uint inPixBase = inWaveBase + lane * GS_IN_STRIDE;
+        uint inPixBase = workWaveBase + lane * GS_IN_STRIDE;
 
         // Zero initialize
         [unroll]
         for (uint k = 0; k < GS_IN_STRIDE; ++k)
-            gsIn[inPixBase + k] = float16_t(0.0h);
+            gsWork[inPixBase + k] = float16_t(0.0h);
 
         if (hDst < imgH && wDst < imgW) {
 #if EMBED_TEMPORAL == 0
             {
                 float3 col = clamp(nanToZero3(loadColor3(int(hDst), int(wDst)) * exposureScale), 0.0f, OIDN_FLT_MAX);
                 col = puForwardNorm(col, normScale);
-                gsIn[inPixBase + 0u] = float16_t(col.x);
-                gsIn[inPixBase + 1u] = float16_t(col.y);
-                gsIn[inPixBase + 2u] = float16_t(col.z);
+                gsWork[inPixBase + 0u] = float16_t(col.x);
+                gsWork[inPixBase + 1u] = float16_t(col.y);
+                gsWork[inPixBase + 2u] = float16_t(col.z);
 
                 uint ch = 3u;
                 if (hasAlbedo != 0u) {
                     float3 alb = clamp(nanToZero3(loadRGB(InAlbedo, int(hDst), int(wDst))), 0.0f, 1.0f);
-                    gsIn[inPixBase + ch + 0u] = float16_t(alb.x);
-                    gsIn[inPixBase + ch + 1u] = float16_t(alb.y);
-                    gsIn[inPixBase + ch + 2u] = float16_t(alb.z);
+                    gsWork[inPixBase + ch + 0u] = float16_t(alb.x);
+                    gsWork[inPixBase + ch + 1u] = float16_t(alb.y);
+                    gsWork[inPixBase + ch + 2u] = float16_t(alb.z);
                     ch += 3u;
                 }
                 if (hasNormal != 0u) {
                     float3 nrm = clamp(nanToZero3(loadRGB(InNormal, int(hDst), int(wDst))), -1.0f, 1.0f) * 0.5f + 0.5f;
-                    gsIn[inPixBase + ch + 0u] = float16_t(nrm.x);
-                    gsIn[inPixBase + ch + 1u] = float16_t(nrm.y);
-                    gsIn[inPixBase + ch + 2u] = float16_t(nrm.z);
+                    gsWork[inPixBase + ch + 0u] = float16_t(nrm.x);
+                    gsWork[inPixBase + ch + 1u] = float16_t(nrm.y);
+                    gsWork[inPixBase + ch + 2u] = float16_t(nrm.z);
                 }
             }
 #elif EMBED_TEMPORAL == 1
@@ -233,42 +233,42 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                 float3 pOut3 = float3(sumOut.x, (imgC > 1u) ? sumOut.y : sumOut.x, (imgC > 2u) ? sumOut.z : ((imgC > 1u) ? sumOut.y : sumOut.x));
                 pOut3 = puForwardNorm(clamp(nanToZero3(pOut3 * exposureScale), 0.0f, OIDN_FLT_MAX), normScale);
 
-                gsIn[inPixBase +  0u] = float16_t(col.x);  gsIn[inPixBase +  1u] = float16_t(col.y);  gsIn[inPixBase +  2u] = float16_t(col.z);
-                gsIn[inPixBase +  3u] = float16_t(dalb.x); gsIn[inPixBase +  4u] = float16_t(dalb.y); gsIn[inPixBase +  5u] = float16_t(dalb.z);
-                gsIn[inPixBase +  6u] = float16_t(salb.x); gsIn[inPixBase +  7u] = float16_t(salb.y); gsIn[inPixBase +  8u] = float16_t(salb.z);
-                gsIn[inPixBase +  9u] = float16_t(nrm.x);  gsIn[inPixBase + 10u] = float16_t(nrm.y);  gsIn[inPixBase + 11u] = float16_t(nrm.z);
-                gsIn[inPixBase + 12u] = float16_t(rgh);
-                gsIn[inPixBase + 13u] = float16_t(mds.z);
-                gsIn[inPixBase + 14u] = float16_t(mds.w);
-                gsIn[inPixBase + 15u] = float16_t(wSrcF - wSrcFl);
-                gsIn[inPixBase + 16u] = float16_t(hSrcF - hSrcFl);
-                gsIn[inPixBase + 17u] = float16_t(saturate(speed));
-                gsIn[inPixBase + 18u] = float16_t(saturate(speed * (1.0f / 64.0f)));
-                gsIn[inPixBase + 19u] = float16_t(pOut3.x); gsIn[inPixBase + 20u] = float16_t(pOut3.y); gsIn[inPixBase + 21u] = float16_t(pOut3.z);
-                gsIn[inPixBase + 22u] = float16_t(sumHid.x); gsIn[inPixBase + 23u] = float16_t(sumHid.y);
-                gsIn[inPixBase + 24u] = float16_t(sumHid.z); gsIn[inPixBase + 25u] = float16_t(sumHid.w);
+                gsWork[inPixBase +  0u] = float16_t(col.x);  gsWork[inPixBase +  1u] = float16_t(col.y);  gsWork[inPixBase +  2u] = float16_t(col.z);
+                gsWork[inPixBase +  3u] = float16_t(dalb.x); gsWork[inPixBase +  4u] = float16_t(dalb.y); gsWork[inPixBase +  5u] = float16_t(dalb.z);
+                gsWork[inPixBase +  6u] = float16_t(salb.x); gsWork[inPixBase +  7u] = float16_t(salb.y); gsWork[inPixBase +  8u] = float16_t(salb.z);
+                gsWork[inPixBase +  9u] = float16_t(nrm.x);  gsWork[inPixBase + 10u] = float16_t(nrm.y);  gsWork[inPixBase + 11u] = float16_t(nrm.z);
+                gsWork[inPixBase + 12u] = float16_t(rgh);
+                gsWork[inPixBase + 13u] = float16_t(mds.z);
+                gsWork[inPixBase + 14u] = float16_t(mds.w);
+                gsWork[inPixBase + 15u] = float16_t(wSrcF - wSrcFl);
+                gsWork[inPixBase + 16u] = float16_t(hSrcF - hSrcFl);
+                gsWork[inPixBase + 17u] = float16_t(saturate(speed));
+                gsWork[inPixBase + 18u] = float16_t(saturate(speed * (1.0f / 64.0f)));
+                gsWork[inPixBase + 19u] = float16_t(pOut3.x); gsWork[inPixBase + 20u] = float16_t(pOut3.y); gsWork[inPixBase + 21u] = float16_t(pOut3.z);
+                gsWork[inPixBase + 22u] = float16_t(sumHid.x); gsWork[inPixBase + 23u] = float16_t(sumHid.y);
+                gsWork[inPixBase + 24u] = float16_t(sumHid.z); gsWork[inPixBase + 25u] = float16_t(sumHid.w);
             }
 #else
             if (temporal == 0u) {
                 float3 col = clamp(nanToZero3(loadColor3(int(hDst), int(wDst)) * exposureScale), 0.0f, OIDN_FLT_MAX);
                 col = puForwardNorm(col, normScale);
-                gsIn[inPixBase + 0u] = float16_t(col.x);
-                gsIn[inPixBase + 1u] = float16_t(col.y);
-                gsIn[inPixBase + 2u] = float16_t(col.z);
+                gsWork[inPixBase + 0u] = float16_t(col.x);
+                gsWork[inPixBase + 1u] = float16_t(col.y);
+                gsWork[inPixBase + 2u] = float16_t(col.z);
 
                 uint ch = 3u;
                 if (hasAlbedo != 0u) {
                     float3 alb = clamp(nanToZero3(loadRGB(InAlbedo, int(hDst), int(wDst))), 0.0f, 1.0f);
-                    gsIn[inPixBase + ch + 0u] = float16_t(alb.x);
-                    gsIn[inPixBase + ch + 1u] = float16_t(alb.y);
-                    gsIn[inPixBase + ch + 2u] = float16_t(alb.z);
+                    gsWork[inPixBase + ch + 0u] = float16_t(alb.x);
+                    gsWork[inPixBase + ch + 1u] = float16_t(alb.y);
+                    gsWork[inPixBase + ch + 2u] = float16_t(alb.z);
                     ch += 3u;
                 }
                 if (hasNormal != 0u) {
                     float3 nrm = clamp(nanToZero3(loadRGB(InNormal, int(hDst), int(wDst))), -1.0f, 1.0f) * 0.5f + 0.5f;
-                    gsIn[inPixBase + ch + 0u] = float16_t(nrm.x);
-                    gsIn[inPixBase + ch + 1u] = float16_t(nrm.y);
-                    gsIn[inPixBase + ch + 2u] = float16_t(nrm.z);
+                    gsWork[inPixBase + ch + 0u] = float16_t(nrm.x);
+                    gsWork[inPixBase + ch + 1u] = float16_t(nrm.y);
+                    gsWork[inPixBase + ch + 2u] = float16_t(nrm.z);
                 }
             } else {
                 float wSrcF = (float(wDst) + 0.5f) * invScaleX + jitterX;
@@ -339,27 +339,27 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                 float3 pOut3 = float3(sumOut.x, (imgC > 1u) ? sumOut.y : sumOut.x, (imgC > 2u) ? sumOut.z : ((imgC > 1u) ? sumOut.y : sumOut.x));
                 pOut3 = puForwardNorm(clamp(nanToZero3(pOut3 * exposureScale), 0.0f, OIDN_FLT_MAX), normScale);
 
-                gsIn[inPixBase +  0u] = float16_t(col.x);  gsIn[inPixBase +  1u] = float16_t(col.y);  gsIn[inPixBase +  2u] = float16_t(col.z);
-                gsIn[inPixBase +  3u] = float16_t(dalb.x); gsIn[inPixBase +  4u] = float16_t(dalb.y); gsIn[inPixBase +  5u] = float16_t(dalb.z);
-                gsIn[inPixBase +  6u] = float16_t(salb.x); gsIn[inPixBase +  7u] = float16_t(salb.y); gsIn[inPixBase +  8u] = float16_t(salb.z);
-                gsIn[inPixBase +  9u] = float16_t(nrm.x);  gsIn[inPixBase + 10u] = float16_t(nrm.y);  gsIn[inPixBase + 11u] = float16_t(nrm.z);
-                gsIn[inPixBase + 12u] = float16_t(rgh);
-                gsIn[inPixBase + 13u] = float16_t(mds.z);
-                gsIn[inPixBase + 14u] = float16_t(mds.w);
-                gsIn[inPixBase + 15u] = float16_t(wSrcF - wSrcFl);
-                gsIn[inPixBase + 16u] = float16_t(hSrcF - hSrcFl);
-                gsIn[inPixBase + 17u] = float16_t(saturate(speed));
-                gsIn[inPixBase + 18u] = float16_t(saturate(speed * (1.0f / 64.0f)));
-                gsIn[inPixBase + 19u] = float16_t(pOut3.x); gsIn[inPixBase + 20u] = float16_t(pOut3.y); gsIn[inPixBase + 21u] = float16_t(pOut3.z);
-                gsIn[inPixBase + 22u] = float16_t(sumHid.x); gsIn[inPixBase + 23u] = float16_t(sumHid.y);
-                gsIn[inPixBase + 24u] = float16_t(sumHid.z); gsIn[inPixBase + 25u] = float16_t(sumHid.w);
+                gsWork[inPixBase +  0u] = float16_t(col.x);  gsWork[inPixBase +  1u] = float16_t(col.y);  gsWork[inPixBase +  2u] = float16_t(col.z);
+                gsWork[inPixBase +  3u] = float16_t(dalb.x); gsWork[inPixBase +  4u] = float16_t(dalb.y); gsWork[inPixBase +  5u] = float16_t(dalb.z);
+                gsWork[inPixBase +  6u] = float16_t(salb.x); gsWork[inPixBase +  7u] = float16_t(salb.y); gsWork[inPixBase +  8u] = float16_t(salb.z);
+                gsWork[inPixBase +  9u] = float16_t(nrm.x);  gsWork[inPixBase + 10u] = float16_t(nrm.y);  gsWork[inPixBase + 11u] = float16_t(nrm.z);
+                gsWork[inPixBase + 12u] = float16_t(rgh);
+                gsWork[inPixBase + 13u] = float16_t(mds.z);
+                gsWork[inPixBase + 14u] = float16_t(mds.w);
+                gsWork[inPixBase + 15u] = float16_t(wSrcF - wSrcFl);
+                gsWork[inPixBase + 16u] = float16_t(hSrcF - hSrcFl);
+                gsWork[inPixBase + 17u] = float16_t(saturate(speed));
+                gsWork[inPixBase + 18u] = float16_t(saturate(speed * (1.0f / 64.0f)));
+                gsWork[inPixBase + 19u] = float16_t(pOut3.x); gsWork[inPixBase + 20u] = float16_t(pOut3.y); gsWork[inPixBase + 21u] = float16_t(pOut3.z);
+                gsWork[inPixBase + 22u] = float16_t(sumHid.x); gsWork[inPixBase + 23u] = float16_t(sumHid.y);
+                gsWork[inPixBase + 24u] = float16_t(sumHid.z); gsWork[inPixBase + 25u] = float16_t(sumHid.w);
             }
 #endif
         }
     }
     EMBED_BARRIER();
 
-    // 2. conv_a: [16 x inCPadded] F16 * [inCPadded x 64] F16 -> [16 x 64] F32 + BiasA -> ReLU -> F16 gsMid
+    // 2. conv_a: [16 x inCPadded] F16 * [inCPadded x 64] F16 (K-sliced stride=32B) -> accA[4] in registers
     Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE> accA[4];
     [unroll] for (uint k = 0u; k < 4u; ++k)
         accA[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
@@ -367,7 +367,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 #if EMBED_TEMPORAL == 0
     {
         auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
-            gsIn, inWaveBase, 16u, MatrixLayout::RowMajor);
+            gsWork, workWaveBase, 16u, MatrixLayout::RowMajor);
         [unroll] for (uint k = 0u; k < 4u; ++k) {
             uint ocTile = k * 16u;
             uint wOffBytes = (ocTile * 16u) * 2u;
@@ -379,86 +379,95 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 #elif EMBED_TEMPORAL == 1
     [unroll] for (uint icTile = 0u; icTile < 32u; icTile += 16u) {
         auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
-            gsIn, inWaveBase + icTile, 32u, MatrixLayout::RowMajor);
+            gsWork, workWaveBase + icTile, 32u, MatrixLayout::RowMajor);
         [unroll] for (uint k = 0u; k < 4u; ++k) {
             uint ocTile = k * 16u;
-            uint wOffBytes = (ocTile * 32u + icTile) * 2u;
+            uint wOffBytes = (((icTile >> 4) * 64u) + ocTile) * 16u * 2u;
             auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
-                WeightA, wOffBytes, 32u * 2u, MatrixLayout::ColMajor);
+                WeightA, wOffBytes, 16u * 2u, MatrixLayout::ColMajor);
             accA[k].MultiplyAccumulate(matA, matB);
         }
     }
 #else
     for (uint icTile = 0u; icTile < inCPadded; icTile += 16u) {
         auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
-            gsIn, inWaveBase + icTile, 32u, MatrixLayout::RowMajor);
+            gsWork, workWaveBase + icTile, 32u, MatrixLayout::RowMajor);
         [unroll] for (uint k = 0u; k < 4u; ++k) {
             uint ocTile = k * 16u;
-            uint wOffBytes = (ocTile * inCPadded + icTile) * 2u;
+            uint wOffBytes = (((icTile >> 4) * 64u) + ocTile) * 16u * 2u;
             auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
-                WeightA, wOffBytes, inCPadded * 2u, MatrixLayout::ColMajor);
+                WeightA, wOffBytes, 16u * 2u, MatrixLayout::ColMajor);
             accA[k].MultiplyAccumulate(matA, matB);
         }
     }
 #endif
+    EMBED_BARRIER(); // gsIn in gsWork is now dead -> reuse gsWork as padded gsMid (stride=72 halfs)!
+
+    uint oLane = lane & 15u;
     [unroll] for (uint k = 0u; k < 4u; ++k) {
         uint ocTile = k * 16u;
         accA[k].Store(gsAcc, accWaveBase, 16u, MatrixLayout::RowMajor);
         EMBED_BARRIER();
-        float bA = BiasA[ocTile + (lane & 15u)];
+        float bA = BiasA[ocTile + oLane];
         for (uint i = lane; i < 256u; i += 32u) {
             uint p = i >> 4;
             uint o = i & 15u;
             float v = max(gsAcc[accWaveBase + i] + bA, 0.0f);
-            gsMid[midWaveBase + p * 64u + ocTile + o] = float16_t(v);
+            gsWork[workWaveBase + p * GS_MID_STRIDE + ocTile + o] = float16_t(v);
         }
         EMBED_BARRIER();
     }
 
-    // 3. conv_b: [16 x 64] F16 * [64 x 32] F16 -> [16 x 32] F32 + BiasB -> round + clamp[0..255] -> 2x2 pixel-unshuffle
+    // 3. conv_b: [16 x 64] F16 * [64 x 32] F16 (K-sliced stride=32B) -> accB[2] in registers
     Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE> accB[2];
     accB[0] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
     accB[1] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
     [unroll] for (uint icTile = 0u; icTile < 64u; icTile += 16u) {
         auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
-            gsMid, midWaveBase + icTile, 64u, MatrixLayout::RowMajor);
+            gsWork, workWaveBase + icTile, GS_MID_STRIDE, MatrixLayout::RowMajor);
         [unroll] for (uint k = 0u; k < 2u; ++k) {
             uint ocTile = k * 16u;
-            uint wOffBytes = (ocTile * 64u + icTile) * 2u;
+            uint wOffBytes = (((icTile >> 4) * 32u) + ocTile) * 16u * 2u;
             auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
-                WeightB, wOffBytes, 64u * 2u, MatrixLayout::ColMajor);
+                WeightB, wOffBytes, 16u * 2u, MatrixLayout::ColMajor);
             accB[k].MultiplyAccumulate(matA, matB);
         }
     }
+
+    // Quantize & unshuffle into registers, then stage in gsAcc[0..127] (reused!) for coalesced Store4!
+    uint packed0[2];
+    uint packed1[2];
     [unroll] for (uint k = 0u; k < 2u; ++k) {
         uint ocTile = k * 16u;
         accB[k].Store(gsAcc, accWaveBase, 16u, MatrixLayout::RowMajor);
         EMBED_BARRIER();
 
-        uint o = lane & 15u;
-        uint ch = ocTile + o;
-        float b = BiasB[ch];
-        for (uint idx = lane; idx < 64u; idx += 32u) {
-            uint u = idx >> 4; // 0..3 half-res column
-            float f00 = gsAcc[accWaveBase + (0u * 8u + (u * 2u + 0u)) * 16u + o] + b;
-            float f01 = gsAcc[accWaveBase + (0u * 8u + (u * 2u + 1u)) * 16u + o] + b;
-            float f10 = gsAcc[accWaveBase + (1u * 8u + (u * 2u + 0u)) * 16u + o] + b;
-            float f11 = gsAcc[accWaveBase + (1u * 8u + (u * 2u + 1u)) * 16u + o] + b;
+        float b = BiasB[ocTile + oLane];
+        [unroll] for (uint step = 0u; step < 2u; ++step) {
+            uint u = (lane + step * 32u) >> 4; // 0..3 half-res column
+            float f00 = gsAcc[accWaveBase + (0u * 8u + (u * 2u + 0u)) * 16u + oLane] + b;
+            float f01 = gsAcc[accWaveBase + (0u * 8u + (u * 2u + 1u)) * 16u + oLane] + b;
+            float f10 = gsAcc[accWaveBase + (1u * 8u + (u * 2u + 0u)) * 16u + oLane] + b;
+            float f11 = gsAcc[accWaveBase + (1u * 8u + (u * 2u + 1u)) * 16u + oLane] + b;
 
-#if defined(USE_FP8)
-            float4 v4 = clamp(float4(f00, f01, f10, f11), 0.0f, 255.0f);
-            uint packed = Convert<ComponentType::F8_E4M3FN, ComponentType::F32>(v4).Data.x;
-#else
             uint v00 = uint(clamp(round(f00), 0.0f, 255.0f));
             uint v01 = uint(clamp(round(f01), 0.0f, 255.0f));
             uint v10 = uint(clamp(round(f10), 0.0f, 255.0f));
             uint v11 = uint(clamp(round(f11), 0.0f, 255.0f));
-            uint packed = v00 | (v01 << 8) | (v10 << 16) | (v11 << 24);
-#endif
-            gsOutPacked[outWaveBase + u * 32u + ch] = packed;
+            uint pk = v00 | (v01 << 8) | (v10 << 16) | (v11 << 24);
+            if (k == 0u) packed0[step] = pk;
+            else         packed1[step] = pk;
         }
         EMBED_BARRIER();
     }
+
+    // Reuse gsAcc[accWaveBase .. +127] as gsOutPacked (0 extra LDS!)
+    [unroll] for (uint step = 0u; step < 2u; ++step) {
+        uint u = (lane + step * 32u) >> 4;
+        gsAcc[accWaveBase + u * 32u +  0u + oLane] = asfloat(packed0[step]);
+        gsAcc[accWaveBase + u * 32u + 16u + oLane] = asfloat(packed1[step]);
+    }
+    EMBED_BARRIER();
 
     // 4. Write 4 half-res pixels (512 bytes = 32 uint4s -> 1 coalesced Store4 per lane!)
     {
@@ -466,9 +475,9 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         uint dw4 = lane & 7u;  // 0..7 uint4 within 128B pixel
         uint wh  = wh0 + u;
         if (wh < halfW) {
-            uint srcIdx = outWaveBase + u * 32u + dw4 * 4u;
-            uint4 pack4 = uint4(gsOutPacked[srcIdx + 0u], gsOutPacked[srcIdx + 1u],
-                                gsOutPacked[srcIdx + 2u], gsOutPacked[srcIdx + 3u]);
+            uint srcIdx = accWaveBase + u * 32u + dw4 * 4u;
+            uint4 pack4 = uint4(asuint(gsAcc[srcIdx + 0u]), asuint(gsAcc[srcIdx + 1u]),
+                                asuint(gsAcc[srcIdx + 2u]), asuint(gsAcc[srcIdx + 3u]));
             uint byteOff = ((hh * halfW + wh) * 128u) + dw4 * 16u;
             OutEmbed.Store4(byteOff, pack4);
         }

@@ -15,11 +15,6 @@ enum class BackendMode {
   Fallback  // Force SM 6.6 fallback compute shaders
 };
 
-enum class PrecisionMode {
-  Int8,     // Native OIDN 3 U8xI8->I32 quantized U-Net
-  Fp8       // FP8 E4M3FNxE4M3FN->F32 hardware LinAlg U-Net (PTQ from .tza)
-};
-
 enum class FilterMode {
   Spatial,  // RTViewportSpatialDenoise (K=5, color + albedo + normal)
   Temporal  // RTViewportTemporalDenoiseUpscale (K=3, recurrent + 1x..3x upscaling)
@@ -35,8 +30,8 @@ struct DeviceConfig {
   uint32_t adapterIndex = 0;
   bool enableDebugLayer = false;
   bool enableProfiling = false;
+  bool enableFusion = true;
   BackendMode backend = BackendMode::Auto;
-  PrecisionMode precision = PrecisionMode::Int8;
   std::string shaderDir = "shaders";
   std::string warpDllPath = "WARP\\d3d10warp.dll";
 };
@@ -49,7 +44,6 @@ struct DeviceInfo {
   uint32_t linearAlgebraTier = 0;
   bool usingLinAlg = false;
   bool usingWaveScope = false; // true = MatrixScope::Wave (Wave32), false = MatrixScope::ThreadGroup
-  bool usingFp8 = false;       // true = FP8 E4M3FN, false = INT8 (U8xI8)
   bool isWarp = false;
 };
 

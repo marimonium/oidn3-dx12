@@ -51,11 +51,6 @@ std::vector<int8_t> repackWeight1x1I8(const TzaTensor& w, int ocPadded);
 // [OC, IC, 3, 3] I8 -> [9][IC][OC_padded] I8 RowMajor (tap = kh * 3 + kw)
 std::vector<int8_t> repackWeight3x3I8(const TzaTensor& w, int ocPadded);
 
-// FP8 E4M3FN conversion & repacking (PTQ from INT8 .tza weights; small integers [-16..16] are exact)
-uint8_t floatToFp8E4M3FN(float v);
-std::vector<uint8_t> repackWeight1x1Fp8(const TzaTensor& w, int ocPadded);
-std::vector<uint8_t> repackWeight3x3Fp8(const TzaTensor& w, int ocPadded);
-
 // Pad 1D float32 tensor [C] -> [cPadded] with zeros
 std::vector<float> padFloat1D(const TzaTensor& t, int cPadded);
 

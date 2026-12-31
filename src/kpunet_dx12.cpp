@@ -82,6 +82,12 @@ struct Conv1x1CB {
   float resScale;
 };
 
+struct Conv1x1FusedCB {
+  uint32_t H, W, IC, MC, OC, feOC, feOCPadded, featCPadded;
+  float resScale;
+  uint32_t _pad0, _pad1, _pad2;
+};
+
 struct PyramidCB {
   uint32_t imgW, imgH, srcW, srcH, tileW, tileH, imgC, temporal;
   uint32_t featCPadded, dstW, dstH;
@@ -99,13 +105,14 @@ struct OutputFilterCB {
 struct Denoiser::Impl {
   Dx12Context ctx;
   FilterMode mode = FilterMode::Spatial;
+  bool enableFusion = true;
   uint32_t filterK = 5;
   float accumScale = 1.0f;
   float disoccThreshold = 0.0125f;
   float puNormScale = computePuNormScale();
 
   // Pipelines & Root Signatures
-  ComPtr<ID3D12RootSignature> rsAutoExp, rsDisocc, rsEmbed, rsConv3x3, rsConv1x1, rsPyramid, rsOutput;
+  ComPtr<ID3D12RootSignature> rsAutoExp, rsDisocc, rsEmbed, rsConv3x3, rsConv1x1, rsConv1x1Fused, rsPyramid, rsOutput;
   ComPtr<ID3D12PipelineState> psoAutoExpDown, psoAutoExpRed, psoAutoExpFinal;
   ComPtr<ID3D12PipelineState> psoDisocc;
   ComPtr<ID3D12PipelineState> psoEmbed;
@@ -117,8 +124,13 @@ struct Denoiser::Impl {
   ComPtr<ID3D12PipelineState> psoConv1x1M0Oc256;
   ComPtr<ID3D12PipelineState> psoConv1x1M1Oc128;
   ComPtr<ID3D12PipelineState> psoConv1x1M2Oc128;
+  ComPtr<ID3D12PipelineState> psoConv1x1FusedEnc192;
+  ComPtr<ID3D12PipelineState> psoConv1x1FusedEnc256;
+  ComPtr<ID3D12PipelineState> psoConv1x1FusedDec0_256;
+  ComPtr<ID3D12PipelineState> psoConv1x1FusedDec192;
+  ComPtr<ID3D12PipelineState> psoConv1x1FusedDec256;
   ComPtr<ID3D12PipelineState> psoMaxPool;
-  ComPtr<ID3D12PipelineState> psoPyrL0, psoPyrDown;
+  ComPtr<ID3D12PipelineState> psoPyrBuildAll;
   ComPtr<ID3D12PipelineState> psoOutputFilter;
 
   // Weights
@@ -192,6 +204,33 @@ struct Denoiser::Impl {
       return buf;
     }
 
+    // For LinearAlgebra conv weights (INT8 elemBytes==1 or FP16 elemBytes==2, IC multiple of 16):
+    // Pack into K-sliced ColumnMajor [IC/16][batch][OC][16] so each 16x16 WMMA B-tile
+    // is contiguous (256B for INT8, 512B for FP16; stride = 16*elemBytes) instead of spanning 16 cachelines.
+    if ((elemBytes == 1u || elemBytes == 2u) && (numRows % 16u) == 0u) {
+      const uint8_t* srcBytes = static_cast<const uint8_t*>(rowMajorData);
+      std::vector<uint8_t> packed(static_cast<size_t>(totalBytes));
+      const size_t matElems = static_cast<size_t>(numRows) * numCols;
+      const uint32_t kSlices = numRows >> 4;
+      for (uint32_t ks = 0; ks < kSlices; ++ks) {
+        for (uint32_t b = 0; b < batchCount; ++b) {
+          const uint8_t* sMat = srcBytes + static_cast<size_t>(b) * matElems * elemBytes;
+          uint8_t* dSlice = packed.data() + (static_cast<size_t>(ks) * batchCount + b) * numCols * 16u * elemBytes;
+          for (uint32_t c = 0; c < numCols; ++c) {
+            uint8_t* dCol = dSlice + static_cast<size_t>(c) * 16u * elemBytes;
+            for (uint32_t kl = 0; kl < 16u; ++kl) {
+              std::memcpy(dCol + kl * elemBytes,
+                          sMat + (static_cast<size_t>(ks * 16u + kl) * numCols + c) * elemBytes,
+                          elemBytes);
+            }
+          }
+        }
+      }
+      GpuBuffer dst = ctx.createDefaultBuffer(totalBytes, false);
+      ctx.uploadBufferSync(dst, packed.data(), totalBytes);
+      return dst;
+    }
+
     GpuBuffer srcRow = ctx.createDefaultBuffer(totalBytes, false);
     ctx.uploadBufferSync(srcRow, rowMajorData, totalBytes);
     GpuBuffer dstCol = ctx.createDefaultBuffer(totalBytes, true);
@@ -229,15 +268,9 @@ struct Denoiser::Impl {
     dst.valid = true;
 
     const uint32_t batchCount = is3x3 ? 9u : 1u;
-    if (ctx.info().usingFp8) {
-      std::vector<uint8_t> wPack = is3x3 ? repackWeight3x3Fp8(w, static_cast<int>(dst.OCPadded))
-                                         : repackWeight1x1Fp8(w, static_cast<int>(dst.OCPadded));
-      dst.weight = uploadAndConvertWeight(wPack.data(), dst.IC, dst.OCPadded, 1u, batchCount);
-    } else {
-      std::vector<int8_t> wPack = is3x3 ? repackWeight3x3I8(w, static_cast<int>(dst.OCPadded))
-                                        : repackWeight1x1I8(w, static_cast<int>(dst.OCPadded));
-      dst.weight = uploadAndConvertWeight(wPack.data(), dst.IC, dst.OCPadded, 1u, batchCount, true);
-    }
+    std::vector<int8_t> wPack = is3x3 ? repackWeight3x3I8(w, static_cast<int>(dst.OCPadded))
+                                      : repackWeight1x1I8(w, static_cast<int>(dst.OCPadded));
+    dst.weight = uploadAndConvertWeight(wPack.data(), dst.IC, dst.OCPadded, 1u, batchCount, true);
     auto sPad = padFloat1D(s, static_cast<int>(dst.OCPadded));
     auto bPad = padFloat1D(b, static_cast<int>(dst.OCPadded));
 
@@ -265,6 +298,7 @@ struct Denoiser::Impl {
 
   void init(const DeviceConfig& config, FilterMode filterMode, const std::string& tzaPath) {
     mode = filterMode;
+    enableFusion = config.enableFusion;
     filterK = (mode == FilterMode::Temporal) ? 3u : 5u;
 
     ctx.init(config);
@@ -273,17 +307,17 @@ struct Denoiser::Impl {
 
     const std::string dir = config.shaderDir + "/";
     const bool useLinAlg = ctx.info().usingLinAlg;
-    const std::string precTag = ctx.info().usingFp8 ? "_fp8" : "";
-    const std::string laSuffix = "_linalg" + precTag + (ctx.info().usingWaveScope ? "_wave.dxil" : "_tg.dxil");
+    const std::string laSuffix = std::string("_linalg") + (ctx.info().usingWaveScope ? "_wave.dxil" : "_tg.dxil");
 
     // Root signatures (exact match with HLSL bindings)
     rsAutoExp = ctx.createComputeRootSignature(1, 4, sizeof(AutoexposureCB) / 4);
     rsDisocc  = ctx.createComputeRootSignature(3, 2, sizeof(DisocclusionCB) / 4);
     rsEmbed   = ctx.createComputeRootSignature(14, 3, sizeof(EmbedCB) / 4);
-    rsConv3x3 = ctx.createComputeRootSignature(5, 1, sizeof(Conv3x3CB) / 4);
-    rsConv1x1 = ctx.createComputeRootSignature(5, 1, sizeof(Conv1x1CB) / 4);
-    rsPyramid = ctx.createComputeRootSignature(5, 2, sizeof(PyramidCB) / 4);
-    rsOutput  = ctx.createComputeRootSignature(3, 3, sizeof(OutputFilterCB) / 4);
+    rsConv3x3      = ctx.createComputeRootSignature(5, 1, sizeof(Conv3x3CB) / 4);
+    rsConv1x1      = ctx.createComputeRootSignature(5, 1, sizeof(Conv1x1CB) / 4);
+    rsConv1x1Fused = ctx.createComputeRootSignature(10, 2, sizeof(Conv1x1FusedCB) / 4);
+    rsPyramid      = ctx.createComputeRootSignature(4, 6, sizeof(PyramidCB) / 4);
+    rsOutput       = ctx.createComputeRootSignature(3, 3, sizeof(OutputFilterCB) / 4);
 
     psoAutoExpDown  = ctx.createComputePsoFromFile(rsAutoExp.Get(), dir + "autoexposure_downsample.dxil");
     psoAutoExpRed   = ctx.createComputePsoFromFile(rsAutoExp.Get(), dir + "autoexposure_reduce.dxil");
@@ -292,23 +326,33 @@ struct Denoiser::Impl {
     if (useLinAlg && ctx.info().usingWaveScope) {
       const std::string modeTag = (mode == FilterMode::Temporal) ? "_temporal" : "_spatial";
       psoEmbed = ctx.createComputePsoFromFile(
-          rsEmbed.Get(), dir + "embed_linalg" + precTag + modeTag + "_wave.dxil");
+          rsEmbed.Get(), dir + "embed_linalg" + modeTag + "_wave.dxil");
       psoConv3x3 = ctx.createComputePsoFromFile(
-          rsConv3x3.Get(), dir + "conv3x3_linalg" + precTag + "_wave.dxil");
+          rsConv3x3.Get(), dir + "conv3x3_linalg_wave.dxil");
       psoConv3x3Oc96 = ctx.createComputePsoFromFile(
-          rsConv3x3.Get(), dir + "conv3x3_linalg" + precTag + "_oc96_wave.dxil");
+          rsConv3x3.Get(), dir + "conv3x3_linalg_oc96_wave.dxil");
       psoConv3x3UpSrc = ctx.createComputePsoFromFile(
-          rsConv3x3.Get(), dir + "conv3x3_linalg" + precTag + "_upsrc_wave.dxil");
+          rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_wave.dxil");
       psoConv3x3UpSrcOc96 = ctx.createComputePsoFromFile(
-          rsConv3x3.Get(), dir + "conv3x3_linalg" + precTag + "_upsrc_oc96_wave.dxil");
+          rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_oc96_wave.dxil");
       psoConv1x1 = ctx.createComputePsoFromFile(
-          rsConv1x1.Get(), dir + "conv1x1_linalg" + precTag + "_m0_oc128_wave.dxil");
+          rsConv1x1.Get(), dir + "conv1x1_linalg_m0_oc128_wave.dxil");
       psoConv1x1M0Oc256 = ctx.createComputePsoFromFile(
-          rsConv1x1.Get(), dir + "conv1x1_linalg" + precTag + "_m0_oc256_wave.dxil");
+          rsConv1x1.Get(), dir + "conv1x1_linalg_m0_oc256_wave.dxil");
       psoConv1x1M1Oc128 = ctx.createComputePsoFromFile(
-          rsConv1x1.Get(), dir + "conv1x1_linalg" + precTag + "_m1_oc128_wave.dxil");
+          rsConv1x1.Get(), dir + "conv1x1_linalg_m1_oc128_wave.dxil");
       psoConv1x1M2Oc128 = ctx.createComputePsoFromFile(
-          rsConv1x1.Get(), dir + "conv1x1_linalg" + precTag + "_m2_oc128_wave.dxil");
+          rsConv1x1.Get(), dir + "conv1x1_linalg_m2_oc128_wave.dxil");
+      psoConv1x1FusedEnc192 = ctx.createComputePsoFromFile(
+          rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc192_wave.dxil");
+      psoConv1x1FusedEnc256 = ctx.createComputePsoFromFile(
+          rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc256_wave.dxil");
+      psoConv1x1FusedDec0_256 = ctx.createComputePsoFromFile(
+          rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec0_mc256_wave.dxil");
+      psoConv1x1FusedDec192 = ctx.createComputePsoFromFile(
+          rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec_mc192_wave.dxil");
+      psoConv1x1FusedDec256 = ctx.createComputePsoFromFile(
+          rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec_mc256_wave.dxil");
     } else {
       psoEmbed = ctx.createComputePsoFromFile(
           rsEmbed.Get(), dir + (useLinAlg ? ("embed" + laSuffix) : "embed_fallback.dxil"));
@@ -318,9 +362,9 @@ struct Denoiser::Impl {
           rsConv1x1.Get(), dir + (useLinAlg ? ("conv1x1" + laSuffix) : "conv1x1_fallback.dxil"));
     }
     psoMaxPool      = ctx.createComputePsoFromFile(rsConv1x1.Get(), dir + "maxpool2x2.dxil");
-    psoPyrL0        = ctx.createComputePsoFromFile(rsPyramid.Get(), dir + "pyramid_level0.dxil");
-    psoPyrDown      = ctx.createComputePsoFromFile(rsPyramid.Get(), dir + "pyramid_downsample.dxil");
-    psoOutputFilter = ctx.createComputePsoFromFile(rsOutput.Get(),  dir + "output_filter.dxil");
+    psoPyrBuildAll  = ctx.createComputePsoFromFile(rsPyramid.Get(), dir + "pyramid_build_all.dxil");
+    psoOutputFilter = ctx.createComputePsoFromFile(
+        rsOutput.Get(), dir + ((filterK == 3u) ? "output_filter_k3.dxil" : "output_filter_k5.dxil"));
 
     // Load TZA weights
     TzaArchive tza = loadTzaFile(tzaPath);
@@ -483,7 +527,7 @@ struct Denoiser::Impl {
     if (ctx.info().usingLinAlg) {
       if (ctx.info().usingWaveScope) {
         const uint32_t ocTile = useOc96 ? 96u : 128u;
-        cmd->Dispatch(ceilDiv(W, 16u), ceilDiv(H, 4u), ceilDiv(w.OC, ocTile));
+        cmd->Dispatch(ceilDiv(W, 16u), ceilDiv(H, 8u), ceilDiv(w.OC, ocTile));
       } else {
         cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OC, 16u), 1);
       }
@@ -565,10 +609,59 @@ struct Denoiser::Impl {
     ctx.endPass();
   }
 
+  void dispatchConv1x1Fused(const char* passName, ID3D12PipelineState* pso,
+                            GpuBuffer& src, const ConvWeightsGpu& wExpd,
+                            const ConvWeightsGpu& wStage2, const ConvWeightsGpu* wFe,
+                            GpuBuffer& out0, GpuBuffer* out1,
+                            uint32_t H, uint32_t W,
+                            uint32_t feOC, uint32_t feOCPadded, uint32_t featCPadded,
+                            float resScale) {
+    ctx.beginPass(passName);
+    auto* cmd = ctx.cmdList();
+    ctx.transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ctx.transition(out0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (out1) ctx.transition(*out1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    Conv1x1FusedCB cb{
+      H, W, wExpd.IC, wExpd.OC, wStage2.OC,
+      feOC, feOCPadded, featCPadded, resScale, 0u, 0u, 0u
+    };
+    cmd->SetComputeRootSignature(rsConv1x1Fused.Get());
+    cmd->SetPipelineState(pso);
+    cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
+    cmd->SetComputeRootShaderResourceView(1,  src.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(2,  wExpd.weight.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(3,  wExpd.scale.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(4,  wExpd.bias.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(5,  wStage2.weight.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(6,  wStage2.scale.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(7,  wStage2.bias.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(8,  wFe ? wFe->weight.gpuAddress() : dummyBuf.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(9,  wFe ? wFe->scale.gpuAddress()  : dummyBuf.gpuAddress());
+    cmd->SetComputeRootShaderResourceView(10, wFe ? wFe->bias.gpuAddress()   : dummyBuf.gpuAddress());
+    cmd->SetComputeRootUnorderedAccessView(11, out0.gpuAddress());
+    cmd->SetComputeRootUnorderedAccessView(12, out1 ? out1->gpuAddress() : dummyBuf.gpuAddress());
+
+    cmd->Dispatch(ceilDiv(W, 16u), ceilDiv(H, 2u), 1);
+    ctx.uavBarrier(&out0);
+    if (out1) ctx.uavBarrier(out1);
+    ctx.endPass();
+  }
+
   void runEncBlock(const char* name, const BlockWeightsGpu& blk, GpuBuffer& in, GpuBuffer& outPooled,
                    uint32_t H, uint32_t W) {
     std::string p(name);
     dispatchConv3x3((p + ".spat_conv").c_str(), in, nullptr, blk.spat, bufTmpSpat, H, W, 0, 0);
+    if (enableFusion && ctx.info().usingLinAlg && ctx.info().usingWaveScope &&
+        ((blk.expd.IC == 96u && blk.expd.OC == 192u && blk.proj.OC == 96u) ||
+         (blk.expd.IC == 128u && blk.expd.OC == 256u && blk.proj.OC == 128u))) {
+      ID3D12PipelineState* pso = (blk.expd.OC == 192u) ? psoConv1x1FusedEnc192.Get()
+                                                       : psoConv1x1FusedEnc256.Get();
+      dispatchConv1x1Fused((p + ".fused_expd_proj_pool").c_str(), pso,
+                           bufTmpSpat, blk.expd, blk.proj, nullptr,
+                           outPooled, nullptr, H, W, 0u, 0u, 0u, blk.proj.residualScale);
+      return;
+    }
     dispatchConv1x1((p + ".expd_conv").c_str(), bufTmpSpat, nullptr, blk.expd, bufTmpExpd, H, W, 0u, 0u);
     dispatchConv1x1((p + ".proj_conv").c_str(), bufTmpExpd, &bufTmpSpat, blk.proj, bufTmpProj, H, W, 1u, 0u);
     dispatchMaxPool2x2((p + ".pool").c_str(), bufTmpProj, outPooled, H, W, blk.proj.OC);
@@ -578,6 +671,27 @@ struct Denoiser::Impl {
                    GpuBuffer* outTensor, GpuBuffer& outFe, uint32_t H, uint32_t W) {
     std::string p(name);
     dispatchConv3x3((p + ".spat_conv").c_str(), skip, &upSrc, blk.spat, bufTmpSpat, H, W, H >> 1, W >> 1);
+    if (enableFusion && ctx.info().usingLinAlg && ctx.info().usingWaveScope) {
+      if (!blk.proj.valid && !outTensor &&
+          blk.expd.IC == 128u && blk.expd.OC == 256u && blk.fe.OCPadded <= 128u) {
+        dispatchConv1x1Fused((p + ".fused_expd_fe").c_str(), psoConv1x1FusedDec0_256.Get(),
+                             bufTmpSpat, blk.expd, blk.fe, nullptr,
+                             outFe, nullptr, H, W,
+                             blk.fe.OC, blk.fe.OCPadded, blk.featCPadded, 0.0f);
+        return;
+      }
+      if (blk.proj.valid && outTensor && blk.fe.OCPadded <= 128u &&
+          ((blk.expd.IC == 96u && blk.expd.OC == 192u && blk.proj.OC == 96u) ||
+           (blk.expd.IC == 128u && blk.expd.OC == 256u && blk.proj.OC == 128u))) {
+        ID3D12PipelineState* pso = (blk.expd.OC == 192u) ? psoConv1x1FusedDec192.Get()
+                                                         : psoConv1x1FusedDec256.Get();
+        dispatchConv1x1Fused((p + ".fused_expd_proj_fe").c_str(), pso,
+                             bufTmpSpat, blk.expd, blk.proj, &blk.fe,
+                             *outTensor, &outFe, H, W,
+                             blk.fe.OC, blk.fe.OCPadded, blk.featCPadded, blk.proj.residualScale);
+        return;
+      }
+    }
     dispatchConv1x1((p + ".expd_conv").c_str(), bufTmpSpat, nullptr, blk.expd, bufTmpExpd, H, W, 0u, 0u);
     if (blk.proj.valid && outTensor) {
       dispatchConv1x1((p + ".proj_conv").c_str(), bufTmpExpd, &bufTmpSpat, blk.proj, *outTensor, H, W, 1u, 0u);
@@ -808,7 +922,7 @@ struct Denoiser::Impl {
     runDecBlock("dec1", dec1, bufSkip1, bufDec2Out,  &bufDec1Out, bufFe[1], h1, w1);
     runDecBlock("dec0", dec0, bufSkip0, bufDec1Out,  nullptr,     bufFe[0], h0, w0);
 
-    // 7. InputPyramid (L0..L4)
+    // 7. Single-Pass InputPyramid (builds L0..L4 in ONE 16x16 dispatch via LDS reduction!)
     {
       ctx.beginPass("input_pyramid");
       ctx.transition(bufFe[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -817,7 +931,8 @@ struct Denoiser::Impl {
         ctx.transition(bufWarpedHid, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ctx.transition(bufHistHidden, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
-      ctx.transition(bufPyr[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      for (int lvl = 0; lvl < 5; ++lvl)
+        ctx.transition(bufPyr[lvl], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
       PyramidCB cb{
         imgW, imgH, srcW, srcH, tileW, tileH, imgC,
@@ -826,32 +941,20 @@ struct Denoiser::Impl {
         inputs.jitterX, inputs.jitterY, invScaleX, invScaleY
       };
       cmd->SetComputeRootSignature(rsPyramid.Get());
-      cmd->SetPipelineState(psoPyrL0.Get());
+      cmd->SetPipelineState(psoPyrBuildAll.Get());
       cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
       cmd->SetComputeRootShaderResourceView(1, bufColor.gpuAddress());
       cmd->SetComputeRootShaderResourceView(2, bufFe[0].gpuAddress());
       cmd->SetComputeRootShaderResourceView(3, (mode == FilterMode::Temporal) ? bufWarpedPrev.gpuAddress() : dummyBuf.gpuAddress());
       cmd->SetComputeRootShaderResourceView(4, (mode == FilterMode::Temporal) ? bufWarpedHid.gpuAddress()  : dummyBuf.gpuAddress());
-      cmd->SetComputeRootShaderResourceView(5, dummyBuf.gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(6, bufPyr[0].gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(7, (mode == FilterMode::Temporal) ? bufHistHidden.gpuAddress() : dummyBuf.gpuAddress());
-      cmd->Dispatch(ceilDiv(tileW, 8u), ceilDiv(tileH, 8u), 1);
+      cmd->SetComputeRootUnorderedAccessView(5, bufPyr[0].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(6, bufPyr[1].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(7, bufPyr[2].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(8, bufPyr[3].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(9, bufPyr[4].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(10, (mode == FilterMode::Temporal) ? bufHistHidden.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->Dispatch(ceilDiv(tileW, 16u), ceilDiv(tileH, 16u), 1);
       ctx.uavBarrier();
-
-      cmd->SetPipelineState(psoPyrDown.Get());
-      for (int lvl = 1; lvl < 5; ++lvl) {
-        uint32_t lw = tileW >> lvl;
-        uint32_t lh = tileH >> lvl;
-        ctx.transition(bufPyr[lvl - 1], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ctx.transition(bufPyr[lvl], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-
-        cb.dstW = lw; cb.dstH = lh;
-        cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
-        cmd->SetComputeRootShaderResourceView(5, bufPyr[lvl - 1].gpuAddress());
-        cmd->SetComputeRootUnorderedAccessView(6, bufPyr[lvl].gpuAddress());
-        cmd->Dispatch(ceilDiv(lw, 8u), ceilDiv(lh, 8u), 1);
-        ctx.uavBarrier(&bufPyr[lvl]);
-      }
       ctx.endPass();
     }
 
@@ -893,7 +996,7 @@ struct Denoiser::Impl {
 
       uint32_t dispW = (lvl == 0) ? imgW : fw;
       uint32_t dispH = (lvl == 0) ? imgH : fh;
-      cmd->Dispatch(ceilDiv(dispW, 8u), ceilDiv(dispH, 8u), 1);
+      cmd->Dispatch(ceilDiv(dispW, 16u), ceilDiv(dispH, 16u), 1);
       ctx.uavBarrier();
       ctx.endPass();
     }
