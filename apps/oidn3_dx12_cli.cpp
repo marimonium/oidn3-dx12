@@ -51,6 +51,8 @@ void printUsage() {
     "  --exposure <val>            Fixed exposure (omit for OIDN 3 autoexposure)\n"
     "  --backend auto|linalg|fallback  Compute backend (default: auto)\n"
     "  --no-fuse                   Disable 1x1+pool/fe kernel fusion (for A/B profiling)\n"
+    "  --no-thread-mulopt-f16      Disable Thread-scope MulOptimal F16 for input_embed (bit-exact F32 Wave path)\n"
+    "  --thread-mulopt-i8          Enable opt-in Thread-scope MulOptimal U8xI8->I32 for dec0 (for non-AMD/newer drivers)\n"
     "  --iters <N>                 Timed benchmark iterations after 1 warmup (default: 1)\n"
     "  --profile                   Print per-pass GPU timestamp breakdown\n"
     "  --pix-capture [out.wpix]    Programmatic PIX GPU capture of 1 inference pass\n"
@@ -314,6 +316,8 @@ int main(int argc, char** argv) {
       else if (arg == "--iters") benchIters = std::max(1, std::stoi(next()));
       else if (arg == "--profile") cfg.enableProfiling = true;
       else if (arg == "--no-fuse") cfg.enableFusion = false;
+      else if (arg == "--no-thread-mulopt-f16") cfg.enableThreadMulOptF16 = false;
+      else if (arg == "--thread-mulopt-i8") cfg.enableThreadMulOptI8 = true;
       else if (arg == "--pix-capture") {
         pixCapture = true;
         if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -393,9 +397,10 @@ int main(int argc, char** argv) {
                                   ? "SM6.6_Fallback(INT8)"
                                   : (info.usingWaveScope ? "SM6.10_dx::linalg::Matrix(Wave32,INT8)"
                                                          : "SM6.10_dx::linalg::Matrix(ThreadGroup,INT8)");
-    std::printf("SM / LA : SM 6.%u | LinearAlgebraTier=0x%X | ActiveBackend=%s | ThreadMulOpt(F16=%d,I8=%d)\n",
+    std::printf("SM / LA : SM 6.%u | LinearAlgebraTier=0x%X | ActiveBackend=%s | ThreadMulOpt(F16=%d/%d,I8=%d/%d)\n",
                 info.highestShaderModel & 0xFu, info.linearAlgebraTier, backendName,
-                info.supportsThreadMulOptF16 ? 1 : 0, info.supportsThreadMulOptI8 ? 1 : 0);
+                info.usingThreadMulOptF16 ? 1 : 0, info.supportsThreadMulOptF16 ? 1 : 0,
+                info.usingThreadMulOptI8 ? 1 : 0, info.supportsThreadMulOptI8 ? 1 : 0);
     std::printf("Input   : %dx%dx%d -> Output: %dx%dx%d | Weights: %s\n",
                 colorImg.width, colorImg.height, colorImg.channels,
                 outImg.width, outImg.height, outImg.channels, weightsPath.c_str());

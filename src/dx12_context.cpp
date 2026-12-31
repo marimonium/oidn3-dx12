@@ -305,6 +305,24 @@ void Dx12Context::transition(GpuBuffer& buf, D3D12_RESOURCE_STATES newState) {
   buf.state = newState;
 }
 
+void Dx12Context::queueTransition(GpuBuffer& buf, D3D12_RESOURCE_STATES newState) {
+  if (!buf.resource || buf.state == newState) return;
+  D3D12_RESOURCE_BARRIER b{};
+  b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  b.Transition.pResource = buf.resource.Get();
+  b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  b.Transition.StateBefore = buf.state;
+  b.Transition.StateAfter = newState;
+  pendingBarriers_.push_back(b);
+  buf.state = newState;
+}
+
+void Dx12Context::flushBarriers() {
+  if (pendingBarriers_.empty()) return;
+  cmdList_->ResourceBarrier(static_cast<UINT>(pendingBarriers_.size()), pendingBarriers_.data());
+  pendingBarriers_.clear();
+}
+
 void Dx12Context::uavBarrier(const GpuBuffer* buf) {
   D3D12_RESOURCE_BARRIER b{};
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -526,6 +544,7 @@ void Dx12Context::beginCommands() {
   checkHr(cmdAlloc_->Reset(), "CommandAllocator::Reset failed");
   checkHr(cmdList_->Reset(cmdAlloc_.Get(), nullptr), "CommandList::Reset failed");
   pendingPassNames_.clear();
+  pendingBarriers_.clear();
   nextQueryIdx_ = 2;
   if (queryHeap_) {
     cmdList_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);

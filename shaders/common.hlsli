@@ -72,6 +72,17 @@ float roundToHalf(float x) {
     return f16tof32(f32tof16(x));
 }
 
+// Pack/unpack 4 exact FP16 channels in 8 bytes (uint2) — bit-exact with roundToHalf4!
+uint2 packHalf4(float4 v) {
+    return uint2(f32tof16(v.x) | (f32tof16(v.y) << 16),
+                 f32tof16(v.z) | (f32tof16(v.w) << 16));
+}
+
+float4 unpackHalf4(uint2 p) {
+    return float4(f16tof32(p.x), f16tof32(p.x >> 16),
+                  f16tof32(p.y), f16tof32(p.y >> 16));
+}
+
 // Catmull-Rom 4-tap weights
 void catmullRomWeights(float t, out float w[4]) {
     float t2 = t * t;

@@ -37,6 +37,7 @@ public:
 
   void init(const DeviceConfig& config);
   const DeviceInfo& info() const { return info_; }
+  DeviceInfo& mutableInfo() { return info_; }
 
   ID3D12Device* device() const { return device_.Get(); }
   ID3D12GraphicsCommandList* cmdList() const { return cmdList_.Get(); }
@@ -64,6 +65,8 @@ public:
                                  uint32_t batchCount = 1u);
 
   void transition(GpuBuffer& buf, D3D12_RESOURCE_STATES newState);
+  void queueTransition(GpuBuffer& buf, D3D12_RESOURCE_STATES newState);
+  void flushBarriers();
   void uavBarrier(const GpuBuffer* buf = nullptr);
   void zeroBuffer(GpuBuffer& dst);
 
@@ -98,6 +101,7 @@ private:
   ComPtr<ID3D12QueryHeap> queryHeap_;
   GpuBuffer queryReadback_;
   uint64_t timestampFreq_ = 0;
+  std::vector<D3D12_RESOURCE_BARRIER> pendingBarriers_;
 };
 
 } // namespace oidn3_dx12

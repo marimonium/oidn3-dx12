@@ -25,11 +25,11 @@ cbuffer OutputFilterCB : register(b0) {
     uint storeHistory;// 1 for temporal L0
 };
 
-StructuredBuffer<float4> InFine     : register(t0); // [fineH][fineW]
-StructuredBuffer<float4> InCoarse   : register(t1); // [coarseH][coarseW]
-ByteAddressBuffer        InFeatures : register(t2); // [fineH][fineW][featCPadded] E3M4 bytes
+StructuredBuffer<uint2>    InFine     : register(t0); // [fineH][fineW] packed FP16x4 (8B/px)
+StructuredBuffer<uint2>    InCoarse   : register(t1); // [coarseH][coarseW] packed FP16x4 (8B/px)
+ByteAddressBuffer          InFeatures : register(t2); // [fineH][fineW][featCPadded] E3M4 bytes
 
-RWStructuredBuffer<float4> OutTensor  : register(u0); // [fineH][fineW] (not finest)
+RWStructuredBuffer<uint2>  OutTensor  : register(u0); // [fineH][fineW] packed FP16x4 (not finest)
 RWStructuredBuffer<float>  OutImage   : register(u1); // [imgH][imgW][imgC] (finest)
 RWStructuredBuffer<float4> OutHistory : register(u2); // [imgH][imgW] (finest + storeHistory)
 
@@ -63,7 +63,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
         uint lx = i - ly * uint(FINE_DIM);
         int sh = clamp(gy0 + int(ly), 0, int(fineH) - 1);
         int sw = clamp(gx0 + int(lx), 0, int(fineW) - 1);
-        gsFine[i] = InFine[uint(sh) * fineW + uint(sw)];
+        gsFine[i] = unpackHalf4(InFine[uint(sh) * fineW + uint(sw)]);
     }
 
     // 2. Cooperatively load 10x10 coarse tile into LDS (when hasCoarse != 0)
@@ -74,7 +74,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
         uint cx = gidx - cy * 10u;
         int sh = clamp(cy0 + int(cy), 0, int(coarseH) - 1);
         int sw = clamp(cx0 + int(cx), 0, int(coarseW) - 1);
-        gsCoarse[gidx] = InCoarse[uint(sh) * coarseW + uint(sw)];
+        gsCoarse[gidx] = unpackHalf4(InCoarse[uint(sh) * coarseW + uint(sw)]);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -172,7 +172,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
         if (imgC > 2u) OutImage[base + 2u] = roundToHalf(max(outVal.z, 0.0f));
         if (imgC > 3u) OutImage[base + 3u] = roundToHalf(max(outVal.w, 0.0f));
     } else {
-        OutTensor[h * fineW + w] = float4(
-            roundToHalf(outVal.x), roundToHalf(outVal.y), roundToHalf(outVal.z), roundToHalf(outVal.w));
+        OutTensor[h * fineW + w] = packHalf4(outVal);
     }
 }

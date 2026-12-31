@@ -57,6 +57,7 @@ add_hlsl_shader(conv1x1_linalg_tg.dxil                shaders/conv1x1_linalg.hls
 add_hlsl_shader(conv1x1_fused_enc_mc192_wave.dxil     shaders/conv1x1_fused_linalg.hlsl main      cs_6_10 "-HV 202x -enable-16bit-types -DFUSE_TYPE=0 -DFUSE_MC=192")
 add_hlsl_shader(conv1x1_fused_enc_mc256_wave.dxil     shaders/conv1x1_fused_linalg.hlsl main      cs_6_10 "-HV 202x -enable-16bit-types -DFUSE_TYPE=0 -DFUSE_MC=256")
 add_hlsl_shader(conv1x1_fused_dec0_mc256_wave.dxil    shaders/conv1x1_fused_linalg.hlsl main      cs_6_10 "-HV 202x -enable-16bit-types -DFUSE_TYPE=1 -DFUSE_MC=256")
+add_hlsl_shader(conv1x1_fused_dec0_thread.dxil        shaders/conv1x1_fused_dec0_thread.hlsl main cs_6_10 "-HV 202x -enable-16bit-types")
 add_hlsl_shader(conv1x1_fused_dec_mc192_wave.dxil     shaders/conv1x1_fused_linalg.hlsl main      cs_6_10 "-HV 202x -enable-16bit-types -DFUSE_TYPE=2 -DFUSE_MC=192")
 add_hlsl_shader(conv1x1_fused_dec_mc256_wave.dxil     shaders/conv1x1_fused_linalg.hlsl main      cs_6_10 "-HV 202x -enable-16bit-types -DFUSE_TYPE=2 -DFUSE_MC=256")
 add_hlsl_shader(maxpool2x2.dxil                shaders/conv1x1_fallback.hlsl cs_maxpool2x2   cs_6_6  "")

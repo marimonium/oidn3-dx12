@@ -31,6 +31,8 @@ struct DeviceConfig {
   bool enableDebugLayer = false;
   bool enableProfiling = false;
   bool enableFusion = true;
+  bool enableThreadMulOptF16 = true;  // Use MatrixScope::Thread + MulOptimal F16 for input_embed when supported
+  bool enableThreadMulOptI8 = false;  // Opt-in: MatrixScope::Thread + MulOptimal U8xI8->I32 for dec0 (AMD driver bug workaround: off by default)
   BackendMode backend = BackendMode::Auto;
   std::string shaderDir = "shaders";
   std::string warpDllPath = "WARP\\d3d10warp.dll";
@@ -46,6 +48,8 @@ struct DeviceInfo {
   bool usingWaveScope = false; // true = MatrixScope::Wave (Wave32), false = MatrixScope::ThreadGroup
   bool supportsThreadMulOptF16 = false;
   bool supportsThreadMulOptI8 = false;
+  bool usingThreadMulOptF16 = false;
+  bool usingThreadMulOptI8 = false;
   bool isWarp = false;
 };
 

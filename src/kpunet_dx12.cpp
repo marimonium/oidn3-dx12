@@ -138,6 +138,10 @@ struct Denoiser::Impl {
   uint32_t embedInCPadded = 16;
   bool useThreadEmbed = false;
   GpuBuffer embedWeightA, embedBiasA, embedWeightB, embedBiasB;
+  bool useThreadDec0 = false;
+  uint32_t dec0ExpdTileBytes = 0, dec0FeTileBytes = 0;
+  GpuBuffer dec0ExpdMulOpt, dec0FeMulOpt;
+  ComPtr<ID3D12PipelineState> psoConv1x1FusedDec0Thread;
   BlockWeightsGpu enc0, enc1, enc2, enc3, enc4a, enc4b, dec3, dec2, dec1, dec0;
 
   // Resolution-dependent working buffers
@@ -385,7 +389,8 @@ struct Denoiser::Impl {
     auto wBPack = repackWeight1x1F16(wB, 64, 32);
 
     useThreadEmbed = false;
-    if (useLinAlg && ctx.info().usingWaveScope && ctx.info().supportsThreadMulOptF16) {
+    if (config.enableThreadMulOptF16 && useLinAlg && ctx.info().usingWaveScope &&
+        ctx.info().supportsThreadMulOptF16) {
       GpuBuffer mulA, mulB;
       uint32_t szA = 0, szB = 0;
       // wAPack is [IC_padded][64] RowMajor == [64][IC_padded] ColumnMajor (stride = 64 * 2)
@@ -403,6 +408,7 @@ struct Denoiser::Impl {
           embedWeightA = std::move(mulA);
           embedWeightB = std::move(mulB);
           useThreadEmbed = true;
+          ctx.mutableInfo().usingThreadMulOptF16 = true;
         } catch (...) {
           useThreadEmbed = false;
         }
@@ -427,6 +433,53 @@ struct Denoiser::Impl {
     uploadBlock(dec2,  tza, "dec2",  true,  true,  true);
     uploadBlock(dec1,  tza, "dec1",  true,  true,  true);
     uploadBlock(dec0,  tza, "dec0",  true,  false, true);
+
+    // Opt-in MatrixScope::Thread + MulOptimal (U8 x I8 -> I32) path for dec0.fused_expd_fe
+    // Enabled via DeviceConfig::enableThreadMulOptI8 / CLI --thread-mulopt-i8.
+    useThreadDec0 = false;
+    if (config.enableThreadMulOptI8 && enableFusion && useLinAlg &&
+        ctx.info().supportsThreadMulOptI8 &&
+        dec0.expd.IC == 128u && dec0.expd.OC == 256u && (dec0.fe.OCPadded % 32u) == 0u) {
+      const auto& wExpd = tza.get("dec0.expd_conv.weight"); // [256, 128, 1, 1] I8 RowMajor
+      const auto& wFe   = tza.get("dec0.fe_conv.weight");   // [feOC, 256, 1, 1] I8 RowMajor
+      const int8_t* expdSrc = reinterpret_cast<const int8_t*>(wExpd.bytes.data());
+      const uint32_t feBlocks = dec0.fe.OCPadded / 32u;
+      std::vector<int8_t> feTiles(static_cast<size_t>(feBlocks) * 2u * 32u * 128u, 0);
+      const int8_t* feSrc = reinterpret_cast<const int8_t*>(wFe.bytes.data());
+      for (uint32_t ob = 0; ob < feBlocks; ++ob) {
+        for (uint32_t kh = 0; kh < 2u; ++kh) {
+          int8_t* dst = feTiles.data() + static_cast<size_t>(ob * 2u + kh) * 32u * 128u;
+          for (uint32_t r = 0; r < 32u; ++r) {
+            uint32_t oc = ob * 32u + r;
+            if (oc < dec0.fe.OC) {
+              std::memcpy(dst + r * 128u, feSrc + static_cast<size_t>(oc) * 256u + kh * 128u, 128u);
+            }
+          }
+        }
+      }
+      GpuBuffer mulE, mulF;
+      uint32_t szE = 0, szF = 0;
+      bool okE = ctx.convertMatrixToMulOptimal(
+          expdSrc, 32u, 128u, 1u, true,
+          D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR, 128u, mulE, szE, 8u);
+      bool okF = okE && ctx.convertMatrixToMulOptimal(
+          feTiles.data(), 32u, 128u, 1u, true,
+          D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR, 128u, mulF, szF, feBlocks * 2u);
+      if (okE && okF) {
+        try {
+          psoConv1x1FusedDec0Thread = ctx.createComputePsoFromFile(
+              rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec0_thread.dxil");
+          dec0ExpdMulOpt = std::move(mulE);
+          dec0FeMulOpt   = std::move(mulF);
+          dec0ExpdTileBytes = szE;
+          dec0FeTileBytes   = szF;
+          useThreadDec0 = true;
+          ctx.mutableInfo().usingThreadMulOptI8 = true;
+        } catch (...) {
+          useThreadDec0 = false;
+        }
+      }
+    }
 
     bufAeResult = ctx.createDefaultBuffer(sizeof(float), true);
     float initExp = 1.0f;
@@ -512,8 +565,8 @@ struct Denoiser::Impl {
       uint32_t lh = tileH >> lvl;
       uint32_t lw = tileW >> lvl;
       bufFe[lvl]   = ctx.createDefaultBuffer(static_cast<uint64_t>(lh) * lw * fePads[lvl], true);
-      bufPyr[lvl]  = ctx.createDefaultBuffer(static_cast<uint64_t>(lh) * lw * 4 * sizeof(float), true);
-      bufFilt[lvl] = ctx.createDefaultBuffer(static_cast<uint64_t>(lh) * lw * 4 * sizeof(float), true);
+      bufPyr[lvl]  = ctx.createDefaultBuffer(static_cast<uint64_t>(lh) * lw * 4 * sizeof(uint16_t), true);
+      bufFilt[lvl] = ctx.createDefaultBuffer(static_cast<uint64_t>(lh) * lw * 4 * sizeof(uint16_t), true);
     }
 
     resetHistory();
@@ -530,9 +583,10 @@ struct Denoiser::Impl {
                        GpuBuffer& dst, uint32_t H, uint32_t W, uint32_t upH, uint32_t upW) {
     ctx.beginPass(passName);
     auto* cmd = ctx.cmdList();
-    ctx.transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (upSrc) ctx.transition(*upSrc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ctx.transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ctx.queueTransition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (upSrc) ctx.queueTransition(*upSrc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ctx.queueTransition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ctx.flushBarriers();
 
     Conv3x3CB cb{ H, W, w.IC, w.OC, upSrc ? 1u : 0u, upH, upW, 0u };
     const bool useOc96 = ctx.info().usingLinAlg && ctx.info().usingWaveScope && (w.OC % 96u == 0u);
@@ -562,7 +616,6 @@ struct Denoiser::Impl {
       uint32_t totalThreads = H * W * (w.OC >> 2);
       cmd->Dispatch(ceilDiv(totalThreads, 64u), 1, 1);
     }
-    ctx.uavBarrier(&dst);
     ctx.endPass();
   }
 
@@ -570,9 +623,10 @@ struct Denoiser::Impl {
                        GpuBuffer& dst, uint32_t H, uint32_t W, uint32_t convMode, uint32_t featCPadded) {
     ctx.beginPass(passName);
     auto* cmd = ctx.cmdList();
-    ctx.transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (res) ctx.transition(*res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ctx.transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ctx.queueTransition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (res) ctx.queueTransition(*res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ctx.queueTransition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ctx.flushBarriers();
 
     Conv1x1CB cb{ H, W, w.IC, w.OC, w.OCPadded, convMode, featCPadded, w.residualScale };
     const bool useOc256 = ctx.info().usingLinAlg && ctx.info().usingWaveScope && (w.OCPadded > 128u);
@@ -608,7 +662,6 @@ struct Denoiser::Impl {
       uint32_t totalThreads = (convMode == 2u) ? (H * W * (featCPadded >> 2)) : (H * W * (w.OC >> 2));
       cmd->Dispatch(ceilDiv(totalThreads, 64u), 1, 1);
     }
-    ctx.uavBarrier(&dst);
     ctx.endPass();
   }
 
@@ -616,8 +669,9 @@ struct Denoiser::Impl {
                           uint32_t H, uint32_t W, uint32_t OC) {
     ctx.beginPass(passName);
     auto* cmd = ctx.cmdList();
-    ctx.transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ctx.transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ctx.queueTransition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ctx.queueTransition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ctx.flushBarriers();
 
     Conv1x1CB cb{ H, W, OC, OC, OC, 0u, 0u, 0.0f };
     cmd->SetComputeRootSignature(rsConv1x1.Get());
@@ -632,7 +686,6 @@ struct Denoiser::Impl {
 
     uint32_t totalOut = (H >> 1) * (W >> 1) * (OC >> 2);
     cmd->Dispatch(ceilDiv(totalOut, 64u), 1, 1);
-    ctx.uavBarrier(&dst);
     ctx.endPass();
   }
 
@@ -645,9 +698,10 @@ struct Denoiser::Impl {
                             float resScale) {
     ctx.beginPass(passName);
     auto* cmd = ctx.cmdList();
-    ctx.transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ctx.transition(out0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    if (out1) ctx.transition(*out1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ctx.queueTransition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ctx.queueTransition(out0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (out1) ctx.queueTransition(*out1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ctx.flushBarriers();
 
     Conv1x1FusedCB cb{
       H, W, wExpd.IC, wExpd.OC, wStage2.OC,
@@ -670,8 +724,6 @@ struct Denoiser::Impl {
     cmd->SetComputeRootUnorderedAccessView(12, out1 ? out1->gpuAddress() : dummyBuf.gpuAddress());
 
     cmd->Dispatch(ceilDiv(W, 16u), ceilDiv(H, 2u), 1);
-    ctx.uavBarrier(&out0);
-    if (out1) ctx.uavBarrier(out1);
     ctx.endPass();
   }
 
@@ -698,6 +750,39 @@ struct Denoiser::Impl {
                    GpuBuffer* outTensor, GpuBuffer& outFe, uint32_t H, uint32_t W) {
     std::string p(name);
     dispatchConv3x3((p + ".spat_conv").c_str(), skip, &upSrc, blk.spat, bufTmpSpat, H, W, H >> 1, W >> 1);
+    if (enableFusion && ctx.info().usingLinAlg) {
+      if (!blk.proj.valid && !outTensor && useThreadDec0 &&
+          blk.expd.IC == 128u && blk.expd.OC == 256u && blk.fe.OCPadded <= 128u) {
+        ctx.beginPass((p + ".fused_expd_fe").c_str());
+        auto* cmd = ctx.cmdList();
+        ctx.queueTransition(bufTmpSpat, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(outFe, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ctx.flushBarriers();
+        Conv1x1FusedCB cb{
+          H, W, blk.expd.IC, blk.expd.OC, blk.fe.OCPadded,
+          blk.fe.OC, blk.fe.OCPadded, blk.featCPadded, 0.0f,
+          dec0ExpdTileBytes, dec0FeTileBytes, 0u
+        };
+        cmd->SetComputeRootSignature(rsConv1x1Fused.Get());
+        cmd->SetPipelineState(psoConv1x1FusedDec0Thread.Get());
+        cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
+        cmd->SetComputeRootShaderResourceView(1,  bufTmpSpat.gpuAddress());
+        cmd->SetComputeRootShaderResourceView(2,  dec0ExpdMulOpt.gpuAddress());
+        cmd->SetComputeRootShaderResourceView(3,  blk.expd.scale.gpuAddress());
+        cmd->SetComputeRootShaderResourceView(4,  blk.expd.bias.gpuAddress());
+        cmd->SetComputeRootShaderResourceView(5,  dec0FeMulOpt.gpuAddress());
+        cmd->SetComputeRootShaderResourceView(6,  blk.fe.scale.gpuAddress());
+        cmd->SetComputeRootShaderResourceView(7,  blk.fe.bias.gpuAddress());
+        cmd->SetComputeRootShaderResourceView(8,  dummyBuf.gpuAddress());
+        cmd->SetComputeRootShaderResourceView(9,  dummyBuf.gpuAddress());
+        cmd->SetComputeRootShaderResourceView(10, dummyBuf.gpuAddress());
+        cmd->SetComputeRootUnorderedAccessView(11, outFe.gpuAddress());
+        cmd->SetComputeRootUnorderedAccessView(12, dummyBuf.gpuAddress());
+        cmd->Dispatch(ceilDiv(W, 32u), H, 1);
+        ctx.endPass();
+        return;
+      }
+    }
     if (enableFusion && ctx.info().usingLinAlg && ctx.info().usingWaveScope) {
       if (!blk.proj.valid && !outTensor &&
           blk.expd.IC == 128u && blk.expd.OC == 256u && blk.fe.OCPadded <= 128u) {
@@ -796,11 +881,12 @@ struct Denoiser::Impl {
       uint32_t aeGroups = std::min(ceilDiv(numBins, 256u), 256u);
       float smooth = (mode == FilterMode::Temporal && prevAutoExp) ? 0.05f : 1.0f;
 
-      ctx.transition(bufColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.transition(bufAeBins, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      ctx.transition(bufAeSums, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      ctx.transition(bufAeCounts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      ctx.transition(bufAeResult, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.queueTransition(bufColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.queueTransition(bufAeBins, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.queueTransition(bufAeSums, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.queueTransition(bufAeCounts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.queueTransition(bufAeResult, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.flushBarriers();
 
       AutoexposureCB cb{ srcW, srcH, imgC, binsW, binsH, numBins, aeGroups, smooth };
       cmd->SetComputeRootSignature(rsAutoExp.Get());
@@ -817,11 +903,11 @@ struct Denoiser::Impl {
 
       cmd->SetPipelineState(psoAutoExpRed.Get());
       cmd->Dispatch(aeGroups, 1, 1);
-      ctx.uavBarrier();
+      ctx.uavBarrier(&bufAeSums);
+      ctx.uavBarrier(&bufAeCounts);
 
       cmd->SetPipelineState(psoAutoExpFinal.Get());
       cmd->Dispatch(1, 1, 1);
-      ctx.uavBarrier(&bufAeResult);
       ctx.endPass();
     }
 
@@ -840,11 +926,12 @@ struct Denoiser::Impl {
         m32 = inputs.invertedDepth ? revM32 : -revM32;
       }
 
-      ctx.transition(bufMotion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.transition(bufDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.transition(prevDepthRead, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.transition(bufDilatedMDS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      ctx.transition(prevDepthWrite, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.queueTransition(bufMotion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.queueTransition(bufDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.queueTransition(prevDepthRead, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.queueTransition(bufDilatedMDS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.queueTransition(prevDepthWrite, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.flushBarriers();
 
       DisocclusionCB cb{
         srcW, srcH, inputs.hwDepth ? 1u : 0u, 0u,
@@ -861,27 +948,27 @@ struct Denoiser::Impl {
       cmd->SetComputeRootUnorderedAccessView(4, bufDilatedMDS.gpuAddress());
       cmd->SetComputeRootUnorderedAccessView(5, prevDepthWrite.gpuAddress());
       cmd->Dispatch(ceilDiv(srcW, 8u), ceilDiv(srcH, 8u), 1);
-      ctx.uavBarrier();
       ctx.endPass();
     }
 
     // 3. InputEmbed (SM 6.10 LinearAlgebra or Fallback)
     {
       ctx.beginPass("input_embed");
-      ctx.transition(bufColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.transition(bufAlbedo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.transition(bufNormal, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.transition(bufAeResult, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.transition(bufSkip0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.queueTransition(bufColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.queueTransition(bufAlbedo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.queueTransition(bufNormal, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.queueTransition(bufAeResult, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.queueTransition(bufSkip0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       if (mode == FilterMode::Temporal) {
-        ctx.transition(bufSpecAlbedo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ctx.transition(bufRoughness, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ctx.transition(bufDilatedMDS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ctx.transition(bufHistOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ctx.transition(bufHistHidden, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ctx.transition(bufWarpedPrev, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        ctx.transition(bufWarpedHid, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ctx.queueTransition(bufSpecAlbedo, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(bufRoughness, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(bufDilatedMDS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(bufHistOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(bufHistHidden, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(bufWarpedPrev, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ctx.queueTransition(bufWarpedHid, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
+      ctx.flushBarriers();
 
       EmbedCB cb{
         imgW, imgH, srcW, srcH, tileW, tileH, imgC, embedInCPadded,
@@ -924,7 +1011,6 @@ struct Denoiser::Impl {
       } else {
         cmd->Dispatch(ceilDiv(halfW, 8u), ceilDiv(halfH, 8u), 1);
       }
-      ctx.uavBarrier();
       ctx.endPass();
     }
 
@@ -954,14 +1040,15 @@ struct Denoiser::Impl {
     // 7. Single-Pass InputPyramid (builds L0..L4 in ONE 16x16 dispatch via LDS reduction!)
     {
       ctx.beginPass("input_pyramid");
-      ctx.transition(bufFe[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       if (mode == FilterMode::Temporal) {
-        ctx.transition(bufWarpedPrev, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ctx.transition(bufWarpedHid, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ctx.transition(bufHistHidden, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ctx.queueTransition(bufFe[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(bufWarpedPrev, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(bufWarpedHid, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(bufHistHidden, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
       for (int lvl = 0; lvl < 5; ++lvl)
-        ctx.transition(bufPyr[lvl], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ctx.queueTransition(bufPyr[lvl], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      ctx.flushBarriers();
 
       PyramidCB cb{
         imgW, imgH, srcW, srcH, tileW, tileH, imgC,
@@ -973,7 +1060,7 @@ struct Denoiser::Impl {
       cmd->SetPipelineState(psoPyrBuildAll.Get());
       cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
       cmd->SetComputeRootShaderResourceView(1, bufColor.gpuAddress());
-      cmd->SetComputeRootShaderResourceView(2, bufFe[0].gpuAddress());
+      cmd->SetComputeRootShaderResourceView(2, (mode == FilterMode::Temporal) ? bufFe[0].gpuAddress() : dummyBuf.gpuAddress());
       cmd->SetComputeRootShaderResourceView(3, (mode == FilterMode::Temporal) ? bufWarpedPrev.gpuAddress() : dummyBuf.gpuAddress());
       cmd->SetComputeRootShaderResourceView(4, (mode == FilterMode::Temporal) ? bufWarpedHid.gpuAddress()  : dummyBuf.gpuAddress());
       cmd->SetComputeRootUnorderedAccessView(5, bufPyr[0].gpuAddress());
@@ -983,7 +1070,6 @@ struct Denoiser::Impl {
       cmd->SetComputeRootUnorderedAccessView(9, bufPyr[4].gpuAddress());
       cmd->SetComputeRootUnorderedAccessView(10, (mode == FilterMode::Temporal) ? bufHistHidden.gpuAddress() : dummyBuf.gpuAddress());
       cmd->Dispatch(ceilDiv(tileW, 16u), ceilDiv(tileH, 16u), 1);
-      ctx.uavBarrier();
       ctx.endPass();
     }
 
@@ -999,16 +1085,17 @@ struct Denoiser::Impl {
       uint32_t cw = (lvl < 4) ? (tileW >> (lvl + 1)) : 0u;
       uint32_t ch = (lvl < 4) ? (tileH >> (lvl + 1)) : 0u;
 
-      ctx.transition(bufPyr[lvl], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      ctx.transition(bufFe[lvl],  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      if (lvl < 4) ctx.transition(bufFilt[lvl + 1], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.queueTransition(bufPyr[lvl], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.queueTransition(bufFe[lvl],  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      if (lvl < 4) ctx.queueTransition(bufFilt[lvl + 1], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       if (lvl > 0) {
-        ctx.transition(bufFilt[lvl], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ctx.queueTransition(bufFilt[lvl], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       } else {
-        ctx.transition(bufOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ctx.queueTransition(bufOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (mode == FilterMode::Temporal)
-          ctx.transition(bufHistOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+          ctx.queueTransition(bufHistOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
+      ctx.flushBarriers();
 
       OutputFilterCB cb{
         fw, fh, cw, ch, imgW, imgH, imgC, filterK,
@@ -1026,7 +1113,6 @@ struct Denoiser::Impl {
       uint32_t dispW = (lvl == 0) ? imgW : fw;
       uint32_t dispH = (lvl == 0) ? imgH : fh;
       cmd->Dispatch(ceilDiv(dispW, 16u), ceilDiv(dispH, 16u), 1);
-      ctx.uavBarrier();
       ctx.endPass();
     }
 

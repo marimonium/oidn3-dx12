@@ -30,11 +30,11 @@ ByteAddressBuffer        InDec0Feat    : register(t1); // [tileH][tileW][featCPa
 StructuredBuffer<float4> InWarpedPrev  : register(t2); // [imgH][imgW]
 StructuredBuffer<float4> InWarpedHid   : register(t3); // [imgH][imgW]
 
-RWStructuredBuffer<float4> OutPyr0       : register(u0); // [tileH][tileW]
-RWStructuredBuffer<float4> OutPyr1       : register(u1); // [tileH/2][tileW/2]
-RWStructuredBuffer<float4> OutPyr2       : register(u2); // [tileH/4][tileW/4]
-RWStructuredBuffer<float4> OutPyr3       : register(u3); // [tileH/8][tileW/8]
-RWStructuredBuffer<float4> OutPyr4       : register(u4); // [tileH/16][tileW/16]
+RWStructuredBuffer<uint2>  OutPyr0       : register(u0); // [tileH][tileW] packed FP16x4 (8B/px)
+RWStructuredBuffer<uint2>  OutPyr1       : register(u1); // [tileH/2][tileW/2] packed FP16x4
+RWStructuredBuffer<uint2>  OutPyr2       : register(u2); // [tileH/4][tileW/4] packed FP16x4
+RWStructuredBuffer<uint2>  OutPyr3       : register(u3); // [tileH/8][tileW/8] packed FP16x4
+RWStructuredBuffer<uint2>  OutPyr4       : register(u4); // [tileH/16][tileW/16] packed FP16x4
 RWStructuredBuffer<float4> OutHistHidden : register(u5); // [imgH][imgW] (temporal)
 
 groupshared float4 gsPyrA[16 * 16]; // 4 KB LDS (L0 -> L2)
@@ -132,8 +132,9 @@ void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 d
             outVal = resampled + histWeight * (prevOut - resampled);
         }
 
-        l0Val = roundToHalf4(outVal);
-        OutPyr0[h * tileW + w] = l0Val;
+        uint2 p0 = packHalf4(outVal);
+        l0Val = unpackHalf4(p0);
+        OutPyr0[h * tileW + w] = p0;
     }
 
     gsPyrA[ly * 16u + lx] = l0Val;
@@ -145,13 +146,13 @@ void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 d
                       gsPyrA[(ly * 2u + 0u) * 16u + (lx * 2u + 1u)] +
                       gsPyrA[(ly * 2u + 1u) * 16u + (lx * 2u + 0u)] +
                       gsPyrA[(ly * 2u + 1u) * 16u + (lx * 2u + 1u)]) * 0.25f;
-        float4 v1 = roundToHalf4(avg);
+        uint2 p1 = packHalf4(avg);
         uint w1 = gid.x * 8u + lx;
         uint h1 = gid.y * 8u + ly;
         uint tw1 = tileW >> 1;
         uint th1 = tileH >> 1;
-        if (w1 < tw1 && h1 < th1) OutPyr1[h1 * tw1 + w1] = v1;
-        gsPyrB[ly * 8u + lx] = v1;
+        if (w1 < tw1 && h1 < th1) OutPyr1[h1 * tw1 + w1] = p1;
+        gsPyrB[ly * 8u + lx] = unpackHalf4(p1);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -161,13 +162,13 @@ void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 d
                       gsPyrB[(ly * 2u + 0u) * 8u + (lx * 2u + 1u)] +
                       gsPyrB[(ly * 2u + 1u) * 8u + (lx * 2u + 0u)] +
                       gsPyrB[(ly * 2u + 1u) * 8u + (lx * 2u + 1u)]) * 0.25f;
-        float4 v2 = roundToHalf4(avg);
+        uint2 p2 = packHalf4(avg);
         uint w2 = gid.x * 4u + lx;
         uint h2 = gid.y * 4u + ly;
         uint tw2 = tileW >> 2;
         uint th2 = tileH >> 2;
-        if (w2 < tw2 && h2 < th2) OutPyr2[h2 * tw2 + w2] = v2;
-        gsPyrA[ly * 4u + lx] = v2;
+        if (w2 < tw2 && h2 < th2) OutPyr2[h2 * tw2 + w2] = p2;
+        gsPyrA[ly * 4u + lx] = unpackHalf4(p2);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -177,24 +178,23 @@ void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 d
                       gsPyrA[(ly * 2u + 0u) * 4u + (lx * 2u + 1u)] +
                       gsPyrA[(ly * 2u + 1u) * 4u + (lx * 2u + 0u)] +
                       gsPyrA[(ly * 2u + 1u) * 4u + (lx * 2u + 1u)]) * 0.25f;
-        float4 v3 = roundToHalf4(avg);
+        uint2 p3 = packHalf4(avg);
         uint w3 = gid.x * 2u + lx;
         uint h3 = gid.y * 2u + ly;
         uint tw3 = tileW >> 3;
         uint th3 = tileH >> 3;
-        if (w3 < tw3 && h3 < th3) OutPyr3[h3 * tw3 + w3] = v3;
-        gsPyrB[ly * 2u + lx] = v3;
+        if (w3 < tw3 && h3 < th3) OutPyr3[h3 * tw3 + w3] = p3;
+        gsPyrB[ly * 2u + lx] = unpackHalf4(p3);
     }
     GroupMemoryBarrierWithGroupSync();
 
     // Level 4: 1x1 (reads gsPyrB)
     if (lx == 0u && ly == 0u) {
         float4 avg = (gsPyrB[0u] + gsPyrB[1u] + gsPyrB[2u] + gsPyrB[3u]) * 0.25f;
-        float4 v4 = roundToHalf4(avg);
         uint w4 = gid.x;
         uint h4 = gid.y;
         uint tw4 = tileW >> 4;
         uint th4 = tileH >> 4;
-        if (w4 < tw4 && h4 < th4) OutPyr4[h4 * tw4 + w4] = v4;
+        if (w4 < tw4 && h4 < th4) OutPyr4[h4 * tw4 + w4] = packHalf4(avg);
     }
 }
