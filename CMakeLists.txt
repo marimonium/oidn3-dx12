@@ -39,6 +39,8 @@ add_hlsl_shader(autoexposure_reduce_final.dxil shaders/autoexposure.hlsl     cs_
 add_hlsl_shader(disocclusion.dxil              shaders/disocclusion.hlsl     main            cs_6_6  "")
 add_hlsl_shader(embed_linalg_spatial_wave.dxil      shaders/embed_linalg.hlsl     main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DEMBED_TEMPORAL=0")
 add_hlsl_shader(embed_linalg_temporal_wave.dxil     shaders/embed_linalg.hlsl     main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DEMBED_TEMPORAL=1")
+add_hlsl_shader(embed_linalg_spatial_thread.dxil    shaders/embed_linalg.hlsl     main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_THREAD_MULOPT -DEMBED_TEMPORAL=0")
+add_hlsl_shader(embed_linalg_temporal_thread.dxil   shaders/embed_linalg.hlsl     main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_THREAD_MULOPT -DEMBED_TEMPORAL=1")
 add_hlsl_shader(embed_linalg_tg.dxil                shaders/embed_linalg.hlsl     main            cs_6_10 "-HV 202x -enable-16bit-types")
 add_hlsl_shader(embed_fallback.dxil                 shaders/embed_fallback.hlsl   main            cs_6_6  "")
 add_hlsl_shader(conv3x3_linalg_wave.dxil            shaders/conv3x3_linalg.hlsl   main            cs_6_10 "-HV 202x -enable-16bit-types -DUSE_WAVE_SCOPE -DCONV3X3_UPSRC=0 -DCONV3X3_OC_TILE=128 -DCONV3X3_8WAVE")

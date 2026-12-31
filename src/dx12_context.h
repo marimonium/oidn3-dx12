@@ -55,6 +55,14 @@ public:
                                   uint32_t numRows, uint32_t numCols,
                                   uint32_t elemBytes, uint32_t batchCount = 1);
 
+  // Convert a [numRows x numCols] matrix (or batchCount matrices) to hardware MulOptimal layout on GPU.
+  // Returns true and populates dstMulOpt (allocated to outDestSize * batchCount) on success.
+  bool convertMatrixToMulOptimal(const void* srcData, uint32_t numRows, uint32_t numCols,
+                                 uint32_t elemBytes, bool isSignedInt8,
+                                 D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT srcLayout, uint32_t srcStride,
+                                 GpuBuffer& dstMulOpt, uint32_t& outDestSize,
+                                 uint32_t batchCount = 1u);
+
   void transition(GpuBuffer& buf, D3D12_RESOURCE_STATES newState);
   void uavBarrier(const GpuBuffer* buf = nullptr);
   void zeroBuffer(GpuBuffer& dst);

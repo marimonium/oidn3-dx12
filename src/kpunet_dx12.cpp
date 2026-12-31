@@ -136,6 +136,7 @@ struct Denoiser::Impl {
   // Weights
   uint32_t embedInC = 0;
   uint32_t embedInCPadded = 16;
+  bool useThreadEmbed = false;
   GpuBuffer embedWeightA, embedBiasA, embedWeightB, embedBiasB;
   BlockWeightsGpu enc0, enc1, enc2, enc3, enc4a, enc4b, dec3, dec2, dec1, dec0;
 
@@ -383,9 +384,35 @@ struct Denoiser::Impl {
     auto wAPack = repackWeight1x1F16(wA, static_cast<int>(embedInCPadded), 64);
     auto wBPack = repackWeight1x1F16(wB, 64, 32);
 
-    embedWeightA = uploadAndConvertWeight(wAPack.data(), embedInCPadded, 64u, 2u, 1u);
+    useThreadEmbed = false;
+    if (useLinAlg && ctx.info().usingWaveScope && ctx.info().supportsThreadMulOptF16) {
+      GpuBuffer mulA, mulB;
+      uint32_t szA = 0, szB = 0;
+      // wAPack is [IC_padded][64] RowMajor == [64][IC_padded] ColumnMajor (stride = 64 * 2)
+      bool okA = ctx.convertMatrixToMulOptimal(
+          wAPack.data(), 64u, embedInCPadded, 2u, false,
+          D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR, 64u * 2u, mulA, szA);
+      bool okB = okA && ctx.convertMatrixToMulOptimal(
+          wBPack.data(), 32u, 64u, 2u, false,
+          D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR, 32u * 2u, mulB, szB);
+      if (okA && okB) {
+        try {
+          const std::string modeTag = (mode == FilterMode::Temporal) ? "_temporal" : "_spatial";
+          psoEmbed = ctx.createComputePsoFromFile(
+              rsEmbed.Get(), dir + "embed_linalg" + modeTag + "_thread.dxil");
+          embedWeightA = std::move(mulA);
+          embedWeightB = std::move(mulB);
+          useThreadEmbed = true;
+        } catch (...) {
+          useThreadEmbed = false;
+        }
+      }
+    }
+    if (!useThreadEmbed) {
+      embedWeightA = uploadAndConvertWeight(wAPack.data(), embedInCPadded, 64u, 2u, 1u);
+      embedWeightB = uploadAndConvertWeight(wBPack.data(), 64u, 32u, 2u, 1u);
+    }
     embedBiasA   = ctx.createDefaultBuffer(bA.bytes.size(), false);
-    embedWeightB = uploadAndConvertWeight(wBPack.data(), 64u, 32u, 2u, 1u);
     embedBiasB   = ctx.createDefaultBuffer(bB.bytes.size(), false);
     ctx.uploadBufferSync(embedBiasA, bA.bytes.data(), bA.bytes.size());
     ctx.uploadBufferSync(embedBiasB, bB.bytes.data(), bB.bytes.size());
@@ -890,7 +917,9 @@ struct Denoiser::Impl {
 
       uint32_t halfW = tileW >> 1;
       uint32_t halfH = tileH >> 1;
-      if (ctx.info().usingLinAlg) {
+      if (useThreadEmbed) {
+        cmd->Dispatch(ceilDiv(halfW, 32u), halfH, 1);
+      } else if (ctx.info().usingLinAlg) {
         cmd->Dispatch(ceilDiv(halfW, 4u), halfH, 1);
       } else {
         cmd->Dispatch(ceilDiv(halfW, 8u), ceilDiv(halfH, 8u), 1);

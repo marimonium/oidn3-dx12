@@ -148,6 +148,27 @@ void Dx12Context::init(const DeviceConfig& config) {
         checkTG(matAType, matBType, accType) &&
         checkTG(D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16, D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
                 D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32);
+
+    auto checkThread = [&](D3D12_LINEAR_ALGEBRA_DATATYPE vecIn,
+                           D3D12_LINEAR_ALGEBRA_DATATYPE matIn,
+                           D3D12_LINEAR_ALGEBRA_DATATYPE biasIn,
+                           D3D12_LINEAR_ALGEBRA_DATATYPE vecOut) {
+      D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT s{};
+      s.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_VECTOR_MATRIX_MULTIPLY;
+      s.ThreadVectorMatrixMultiply.VectorInputType  = vecIn;
+      s.ThreadVectorMatrixMultiply.MatrixInputType  = matIn;
+      s.ThreadVectorMatrixMultiply.BiasInputType    = biasIn;
+      s.ThreadVectorMatrixMultiply.VectorResultType = vecOut;
+      return SUCCEEDED(device_->CheckFeatureSupport(
+                 D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &s, sizeof(s))) &&
+             (s.ThreadVectorMatrixMultiply.SupportFlags & D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED);
+    };
+    info_.supportsThreadMulOptF16 = checkThread(
+        D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16, D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+        D3D12_LINEAR_ALGEBRA_DATATYPE_NONE, D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16);
+    info_.supportsThreadMulOptI8 = checkThread(
+        D3D12_LINEAR_ALGEBRA_DATATYPE_UINT8, D3D12_LINEAR_ALGEBRA_DATATYPE_SINT8,
+        D3D12_LINEAR_ALGEBRA_DATATYPE_NONE, D3D12_LINEAR_ALGEBRA_DATATYPE_SINT32);
   }
 
   const bool canUseLinAlg = hasLinAlg && (supportsWave32 || supportsThreadGroup);
@@ -348,6 +369,62 @@ bool Dx12Context::convertMatrixRowToColMajor(GpuBuffer& srcRowMajor, GpuBuffer& 
   cmd13->ConvertLinearAlgebraMatrix(infos.data(), batchCount);
   uavBarrier(&dstColMajor);
   transition(dstColMajor, D3D12_RESOURCE_STATE_COMMON);
+  endCommandsAndWait();
+  return true;
+}
+
+bool Dx12Context::convertMatrixToMulOptimal(const void* srcData, uint32_t numRows, uint32_t numCols,
+                                            uint32_t elemBytes, bool isSignedInt8,
+                                            D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT srcLayout, uint32_t srcStride,
+                                            GpuBuffer& dstMulOpt, uint32_t& outDestSize,
+                                            uint32_t batchCount) {
+  ComPtr<ID3D12Device17> dev17;
+  ComPtr<ID3D12GraphicsCommandList13> cmd13;
+  if (FAILED(device_->QueryInterface(IID_PPV_ARGS(&dev17))) ||
+      FAILED(cmdList_->QueryInterface(IID_PPV_ARGS(&cmd13)))) {
+    return false;
+  }
+
+  D3D12_LINEAR_ALGEBRA_DATATYPE dt =
+      (elemBytes == 2u) ? D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16
+                        : (isSignedInt8 ? D3D12_LINEAR_ALGEBRA_DATATYPE_SINT8
+                                        : D3D12_LINEAR_ALGEBRA_DATATYPE_UINT8);
+  const uint32_t srcMatBytes = numRows * numCols * elemBytes;
+  const uint64_t totalSrcBytes = static_cast<uint64_t>(srcMatBytes) * batchCount;
+
+  D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_DEST_INFO destInfo{};
+  destInfo.DestLayout   = D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_MUL_OPTIMAL;
+  destInfo.DestStride   = 0u;
+  destInfo.NumRows      = numRows;
+  destInfo.NumColumns   = numCols;
+  destInfo.DestDataType = dt;
+  dev17->GetLinearAlgebraMatrixConversionDestinationInfo(&destInfo);
+  if (destInfo.DestSize == 0) {
+    return false;
+  }
+
+  GpuBuffer srcBuf = createDefaultBuffer(totalSrcBytes, false);
+  uploadBufferSync(srcBuf, srcData, totalSrcBytes);
+  dstMulOpt = createDefaultBuffer(static_cast<uint64_t>(destInfo.DestSize) * batchCount, true);
+  outDestSize = destInfo.DestSize;
+
+  std::vector<D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO> infos(batchCount);
+  for (uint32_t b = 0; b < batchCount; ++b) {
+    infos[b].DestInfo            = destInfo;
+    infos[b].SrcInfo.SrcSize     = srcMatBytes;
+    infos[b].SrcInfo.SrcDataType = dt;
+    infos[b].SrcInfo.SrcLayout   = srcLayout;
+    infos[b].SrcInfo.SrcStride   = srcStride;
+    infos[b].DataDesc.SrcVA      = srcBuf.gpuAddress() + static_cast<uint64_t>(b) * srcMatBytes;
+    infos[b].DataDesc.DestVA     = dstMulOpt.gpuAddress() + static_cast<uint64_t>(b) * destInfo.DestSize;
+  }
+
+  beginCommands();
+  transition(srcBuf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(dstMulOpt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  cmd13->ConvertLinearAlgebraMatrix(infos.data(), batchCount);
+  uavBarrier(&dstMulOpt);
+  transition(dstMulOpt, D3D12_RESOURCE_STATE_COMMON);
   endCommandsAndWait();
   return true;
 }

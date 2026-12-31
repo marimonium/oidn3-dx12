@@ -393,8 +393,9 @@ int main(int argc, char** argv) {
                                   ? "SM6.6_Fallback(INT8)"
                                   : (info.usingWaveScope ? "SM6.10_dx::linalg::Matrix(Wave32,INT8)"
                                                          : "SM6.10_dx::linalg::Matrix(ThreadGroup,INT8)");
-    std::printf("SM / LA : SM 6.%u | LinearAlgebraTier=0x%X | ActiveBackend=%s\n",
-                info.highestShaderModel & 0xFu, info.linearAlgebraTier, backendName);
+    std::printf("SM / LA : SM 6.%u | LinearAlgebraTier=0x%X | ActiveBackend=%s | ThreadMulOpt(F16=%d,I8=%d)\n",
+                info.highestShaderModel & 0xFu, info.linearAlgebraTier, backendName,
+                info.supportsThreadMulOptF16 ? 1 : 0, info.supportsThreadMulOptI8 ? 1 : 0);
     std::printf("Input   : %dx%dx%d -> Output: %dx%dx%d | Weights: %s\n",
                 colorImg.width, colorImg.height, colorImg.channels,
                 outImg.width, outImg.height, outImg.channels, weightsPath.c_str());

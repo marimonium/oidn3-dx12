@@ -44,6 +44,8 @@ struct DeviceInfo {
   uint32_t linearAlgebraTier = 0;
   bool usingLinAlg = false;
   bool usingWaveScope = false; // true = MatrixScope::Wave (Wave32), false = MatrixScope::ThreadGroup
+  bool supportsThreadMulOptF16 = false;
+  bool supportsThreadMulOptI8 = false;
   bool isWarp = false;
 };
 
