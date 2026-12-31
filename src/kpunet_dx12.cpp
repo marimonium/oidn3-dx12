@@ -374,6 +374,18 @@ struct Denoiser::Impl {
           rsConv3x3.Get(), dir + (useLinAlg ? ("conv3x3" + laSuffix) : "conv3x3_fallback.dxil"));
       psoConv1x1 = ctx.createComputePsoFromFile(
           rsConv1x1.Get(), dir + (useLinAlg ? ("conv1x1" + laSuffix) : "conv1x1_fallback.dxil"));
+      if (!useLinAlg) {
+        psoConv1x1FusedEnc192 = ctx.createComputePsoFromFile(
+            rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc192_fallback.dxil");
+        psoConv1x1FusedEnc256 = ctx.createComputePsoFromFile(
+            rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc256_fallback.dxil");
+        psoConv1x1FusedDec0_256 = ctx.createComputePsoFromFile(
+            rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec0_mc256_fallback.dxil");
+        psoConv1x1FusedDec192 = ctx.createComputePsoFromFile(
+            rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec_mc192_fallback.dxil");
+        psoConv1x1FusedDec256 = ctx.createComputePsoFromFile(
+            rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec_mc256_fallback.dxil");
+      }
     }
     psoMaxPool      = ctx.createComputePsoFromFile(rsConv1x1.Get(), dir + "maxpool2x2.dxil");
     psoPyrBuildAll  = ctx.createComputePsoFromFile(
@@ -644,8 +656,7 @@ struct Denoiser::Impl {
         cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OC, 16u), 1);
       }
     } else {
-      uint32_t totalThreads = H * W * (w.OC >> 2);
-      cmd->Dispatch(ceilDiv(totalThreads, 64u), 1, 1);
+      cmd->Dispatch(ceilDiv(W, 16u), ceilDiv(H, 8u), ceilDiv(w.OC, 32u));
     }
     ctx.endPass();
   }
@@ -690,8 +701,11 @@ struct Denoiser::Impl {
         cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OCPadded, 16u), 1);
       }
     } else {
-      uint32_t totalThreads = (convMode == 2u) ? (H * W * (featCPadded >> 2)) : (H * W * (w.OC >> 2));
-      cmd->Dispatch(ceilDiv(totalThreads, 64u), 1, 1);
+      if (convMode == 2u) {
+        cmd->Dispatch(ceilDiv(H * W, 128u), ceilDiv(featCPadded, 8u), 1);
+      } else {
+        cmd->Dispatch(ceilDiv(H * W, 128u), ceilDiv(w.OC, 32u), 1);
+      }
     }
     ctx.endPass();
   }
@@ -762,7 +776,7 @@ struct Denoiser::Impl {
                    uint32_t H, uint32_t W) {
     std::string p(name);
     dispatchConv3x3((p + ".spat_conv").c_str(), in, nullptr, blk.spat, bufTmpSpat, H, W, 0, 0);
-    if (enableFusion && ctx.info().usingLinAlg && ctx.info().usingWaveScope &&
+    if (enableFusion && (!ctx.info().usingLinAlg || ctx.info().usingWaveScope) &&
         ((blk.expd.IC == 96u && blk.expd.OC == 192u && blk.proj.OC == 96u) ||
          (blk.expd.IC == 128u && blk.expd.OC == 256u && blk.proj.OC == 128u))) {
       ID3D12PipelineState* pso = (blk.expd.OC == 192u) ? psoConv1x1FusedEnc192.Get()
@@ -814,7 +828,7 @@ struct Denoiser::Impl {
         return;
       }
     }
-    if (enableFusion && ctx.info().usingLinAlg && ctx.info().usingWaveScope) {
+    if (enableFusion && (!ctx.info().usingLinAlg || ctx.info().usingWaveScope)) {
       if (!blk.proj.valid && !outTensor &&
           blk.expd.IC == 128u && blk.expd.OC == 256u && blk.fe.OCPadded <= 128u) {
         dispatchConv1x1Fused((p + ".fused_expd_fe").c_str(), psoConv1x1FusedDec0_256.Get(),
