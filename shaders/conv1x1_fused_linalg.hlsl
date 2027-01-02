@@ -58,7 +58,22 @@ StructuredBuffer<float> FeBias    : register(t9); // [feOCPadded] (FUSE_TYPE==2)
 RWByteAddressBuffer     OutDst0   : register(u0); // OutPooled (0), OutFe (1), OutProj (2)
 RWByteAddressBuffer     OutDst1   : register(u1); // OutFe (2)
 
-#if FUSE_MC == 128
+#if FUSE_MC == 96
+  // Lite-B Encoder (IC=OC=48, MC=96): 6 waves [192] = 2 rows x 3 oc-thirds (16 OC each), 0% waste!
+  #define FUSE_IC      48u
+  #define FUSE_IC_DW   12u
+  #define FUSE_IC_Q    3u    // 48 / 16 bytes
+  #define FUSE_IC_STR  64u   // +16B (+4 dw) LDS padding to avoid bank conflicts
+  #define FUSE_IC_SDW  16u
+  #define FUSE_MC_U    96u
+  #define FUSE_MC_DW   24u
+  #define FUSE_MC_STR  112u  // +16B (+4 dw) LDS padding
+  #define FUSE_MC_SDW  28u
+  #define PROJ_K_TILES 1u    // 6 waves = 2 rows x 3 oc-thirds x 16 OC = 48 OC
+  #define FUSE_WAVES   6u
+  #define FUSE_THREADS 192
+  #define EXPD_K_TILES 1u    // 6 waves x 16 OC = 96
+#elif FUSE_MC == 128
   #define FUSE_IC      64u
   #define FUSE_IC_DW   16u
   #define FUSE_IC_Q    4u    // 64 / 16 bytes
@@ -157,6 +172,9 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
   #if FUSE_MC == 192
             uint pix = q / 6u;
             uint c16 = (q - pix * 6u) * 16u;
+  #elif FUSE_MC == 96
+            uint pix = q / 3u;
+            uint c16 = (q - pix * 3u) * 16u;
   #elif FUSE_MC == 128
             uint pix = q >> 2;
             uint c16 = (q & 3u) << 4;
@@ -182,7 +200,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     // Stage 1: expd_conv (32 px x IC from gsC -> 32 px x MC in gsMid)
     // -------------------------------------------------------------------------
 #if FUSE_TYPE == 0
-  #if FUSE_MC == 192 || FUSE_MC == 128
+  #if FUSE_MC == 192 || FUSE_MC == 128 || FUSE_MC == 96
     uint resCached[PROJ_K_TILES][2];
   #else
     uint resCached0[2];
@@ -218,10 +236,17 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         // cache each lane's 4 (MC=256) or 6 (MC=192) residual words from gsC in VGPRs -> zero InSrc re-reads!
         // Decoder (FUSE_TYPE==2) has 3 stages (tighter VGPR budget) and small L2-hot InSrc -> read InSrc in Stage 2!
 #if FUSE_TYPE == 0
-  #if FUSE_MC == 192 || FUSE_MC == 128
+  #if FUSE_MC == 192 || FUSE_MC == 128 || FUSE_MC == 96
         {
+    #if FUSE_MC == 96
+            uint row        = waveId / 3u;
+            uint ocThird    = waveId - row * 3u;
+            uint rowPixBase = row * 16u;
+            uint ocBase     = ocThird * 16u;
+    #else
             uint rowPixBase = (waveId >> 1) * 16u;
             uint ocBase     = (waveId & 1u) * (PROJ_K_TILES * 16u);
+    #endif
             [unroll]
             for (uint k = 0u; k < PROJ_K_TILES; ++k) {
                 uint oDw = (ocBase + k * 16u + dw * 4u) >> 2;
@@ -286,12 +311,18 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     // =========================================================================
     // FUSE_TYPE == 0: Encoder Stage 2 (proj_conv + VGPR-cached residual + maxpool2x2)
     // =========================================================================
-  #if FUSE_MC == 192 || FUSE_MC == 128
-    // 4 waves: waveId = row * 2 + ocHalf -> each wave computes 1 row x (PROJ_K_TILES * 16) OC
+  #if FUSE_MC == 192 || FUSE_MC == 128 || FUSE_MC == 96
+    // 4 waves (MC=192/128) or 6 waves (MC=96): each wave computes 1 row x (PROJ_K_TILES * 16) OC
     {
+    #if FUSE_MC == 96
+        uint row    = waveId / 3u;
+        uint ocPart = waveId - row * 3u;
+        uint ocBase = ocPart * 16u;
+    #else
         uint row    = waveId >> 1;
         uint ocHalf = waveId & 1u;
         uint ocBase = ocHalf * (PROJ_K_TILES * 16u);
+    #endif
         uint aRowOff = row * 16u * FUSE_MC_STR;
         Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc[PROJ_K_TILES];
         [unroll] for (uint k = 0u; k < PROJ_K_TILES; ++k)
@@ -591,7 +622,22 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     {
         const uint totalQ = 32u * FUSE_IC_Q;
         for (uint q = gidx; q < totalQ; q += uint(FUSE_THREADS)) {
-  #if FUSE_MC == 128
+  #if FUSE_MC == 96
+  // Lite-B Encoder (IC=OC=48, MC=96): 6 waves [192] = 2 rows x 3 oc-thirds (16 OC each), 0% waste!
+  #define FUSE_IC      48u
+  #define FUSE_IC_DW   12u
+  #define FUSE_IC_Q    3u    // 48 / 16 bytes
+  #define FUSE_IC_STR  64u   // +16B (+4 dw) LDS padding to avoid bank conflicts
+  #define FUSE_IC_SDW  16u
+  #define FUSE_MC_U    96u
+  #define FUSE_MC_DW   24u
+  #define FUSE_MC_STR  112u  // +16B (+4 dw) LDS padding
+  #define FUSE_MC_SDW  28u
+  #define PROJ_K_TILES 1u    // 6 waves = 2 rows x 3 oc-thirds x 16 OC = 48 OC
+  #define FUSE_WAVES   6u
+  #define FUSE_THREADS 192
+  #define EXPD_K_TILES 1u    // 6 waves x 16 OC = 96
+#elif FUSE_MC == 128
             uint pix = q >> 2;
             uint c16 = (q & 3u) << 4;
   #else

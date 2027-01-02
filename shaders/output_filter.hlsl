@@ -23,11 +23,14 @@ cbuffer OutputFilterCB : register(b0) {
     uint hasCoarse;   // 0 for L4 (coarsest), 1 for L3..L0
     uint isFinest;    // 1 for L0 (writes final output image)
     uint storeHistory;// 1 for temporal L0
+    uint demodulate;  // 1 = remodulate L0 output by InDemodAlbedo before storing OutHistory/OutImage
+    uint3 _pad0;
 };
 
-StructuredBuffer<uint2>    InFine     : register(t0); // [fineH][fineW] packed FP16x4 (8B/px)
-StructuredBuffer<uint2>    InCoarse   : register(t1); // [coarseH][coarseW] packed FP16x4 (8B/px)
-ByteAddressBuffer          InFeatures : register(t2); // [fineH][fineW][featCPadded] E3M4 bytes
+StructuredBuffer<uint2>    InFine        : register(t0); // [fineH][fineW] packed FP16x4 (8B/px)
+StructuredBuffer<uint2>    InCoarse      : register(t1); // [coarseH][coarseW] packed FP16x4 (8B/px)
+ByteAddressBuffer          InFeatures    : register(t2); // [fineH][fineW][featCPadded] E3M4 bytes
+StructuredBuffer<uint2>    InDemodAlbedo : register(t3); // [imgH][imgW] packed FP16x4 (8B/px)
 
 RWStructuredBuffer<uint2>  OutTensor  : register(u0); // [fineH][fineW] packed FP16x4 (not finest)
 RWStructuredBuffer<float>  OutImage   : register(u1); // [imgH][imgW][imgC] (finest)
@@ -179,6 +182,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
 
     // 5. Store
     if (isFinest != 0u) {
+        if (demodulate != 0u) {
+            float3 effAlb = unpackHalf4(InDemodAlbedo[h * imgW + w]).xyz;
+            outVal.xyz = clamp(max(outVal.xyz, 0.0f) * effAlb, 0.0f, OIDN_HLF_MAX);
+        }
         if (storeHistory != 0u) {
             OutHistory[h * imgW + w] = packHalf4(outVal);
         }

@@ -36,6 +36,7 @@ struct DeviceConfig {
   bool enableDebugLayer = false;
   bool enableProfiling = false;
   bool enableFusion = true;
+  bool enableDemodulate = false;      // Experimental: demodulate InputPyramid color path by effective Albedo and remodulate in OutputFilter L0
   bool enableThreadMulOptF16 = true;  // Use MatrixScope::Thread + MulOptimal F16 for input_embed when supported
   bool enableThreadMulOptI8 = false;  // Opt-in: MatrixScope::Thread + MulOptimal U8xI8->I32 for dec0 (AMD driver bug workaround: off by default)
   BackendMode backend = BackendMode::Auto;
@@ -182,6 +183,10 @@ public:
 
   // Resets temporal recurrence state (and zeroes GPU history buffers if already allocated)
   void resetHistory();
+
+  // Toggles experimental InputPyramid/OutputFilter Albedo demodulation (resets temporal history when changed)
+  void setDemodulate(bool enable);
+  bool getDemodulate() const;
 
   // Returns per-pass GPU timings from the last execute() when DeviceConfig::enableProfiling is true
   const std::vector<PassTiming>& getLastPassTimings() const;

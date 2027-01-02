@@ -22,19 +22,27 @@ cbuffer PyramidCB : register(b0) {
     uint imgC;        // 1..4
     uint temporal;    // 0 = spatial, 1 = temporal
     uint featCPadded; // dec0 feature stride in bytes (32 for temporal)
-    uint dstW;        // unused in fused path
-    uint dstH;        // unused in fused path
+    uint demodulate;    // 1 = demodulate Pyramid color path by effective Albedo
+    uint hasSpecAlbedo; // 1 = include InSpecAlbedo in effective Albedo
     float accumScale;
     float jitterX;
     float jitterY;
     float invScaleX;
     float invScaleY;
+    float upscaleX;
+    float upscaleY;
+    float demodEps;
+    uint _pad0;
 };
 
-StructuredBuffer<float>  InColor       : register(t0);
-ByteAddressBuffer        InDec0Feat    : register(t1); // [tileH][tileW][featCPadded] E3M4 bytes
-StructuredBuffer<uint2>  InWarpedPrev  : register(t2); // [imgH][imgW] packed FP16x4 (8B/px)
-StructuredBuffer<uint2>  InWarpedHid   : register(t3); // [imgH][imgW] packed FP16x4 (8B/px)
+StructuredBuffer<float>  InColor          : register(t0);
+ByteAddressBuffer        InDec0Feat       : register(t1); // [tileH][tileW][featCPadded] E3M4 bytes
+StructuredBuffer<uint2>  InWarpedPrev     : register(t2); // [imgH][imgW] packed FP16x4 (8B/px)
+StructuredBuffer<uint2>  InWarpedHid      : register(t3); // [imgH][imgW] packed FP16x4 (8B/px)
+StructuredBuffer<float>  InAlbedo         : register(t4); // [srcH][srcW][3]
+StructuredBuffer<float>  InSpecAlbedo     : register(t5); // [srcH][srcW][3]
+StructuredBuffer<float4> InDilatedMDS     : register(t6); // [srcH][srcW] (mx, my, disocc, slope)
+StructuredBuffer<uint2>  InHistAlbedoPrev : register(t7); // [imgH][imgW] packed FP16x4 (8B/px)
 
 RWStructuredBuffer<uint2>  OutPyr0       : register(u0); // [tileH][tileW] packed FP16x4 (8B/px)
 RWStructuredBuffer<uint2>  OutPyr1       : register(u1); // [tileH/2][tileW/2] packed FP16x4
@@ -42,6 +50,7 @@ RWStructuredBuffer<uint2>  OutPyr2       : register(u2); // [tileH/4][tileW/4] p
 RWStructuredBuffer<uint2>  OutPyr3       : register(u3); // [tileH/8][tileW/8] packed FP16x4
 RWStructuredBuffer<uint2>  OutPyr4       : register(u4); // [tileH/16][tileW/16] packed FP16x4
 RWStructuredBuffer<uint2>  OutHistHidden : register(u5); // [imgH][imgW] packed FP16x4 (temporal)
+RWStructuredBuffer<uint2>  OutHistAlbedo : register(u6); // [imgH][imgW] packed FP16x4 (demodulate)
 
 groupshared float4 gsPyrA[16 * 16]; // 4 KB LDS (L0 -> L2)
 groupshared float4 gsPyrB[8 * 8];   // 1 KB LDS (L1 -> L3) ping-pong avoids cross-wave data race!
@@ -63,6 +72,23 @@ float4 loadSanitizedColor(int h, int w) {
 
 float4 roundToHalf4(float4 v) {
     return float4(roundToHalf(v.x), roundToHalf(v.y), roundToHalf(v.z), roundToHalf(v.w));
+}
+
+float3 loadSanitizedEffAlbedo(int h, int w) {
+    int ch = clamp(h, 0, int(srcH) - 1);
+    int cw = clamp(w, 0, int(srcW) - 1);
+    uint base = (uint(ch) * srcW + uint(cw)) * 3u;
+    float3 a = float3(
+        clamp(nanToZero(InAlbedo[base + 0u]), 0.0f, 1.0f),
+        clamp(nanToZero(InAlbedo[base + 1u]), 0.0f, 1.0f),
+        clamp(nanToZero(InAlbedo[base + 2u]), 0.0f, 1.0f));
+    if (hasSpecAlbedo != 0u) {
+        a += float3(
+            clamp(nanToZero(InSpecAlbedo[base + 0u]), 0.0f, 1.0f),
+            clamp(nanToZero(InSpecAlbedo[base + 1u]), 0.0f, 1.0f),
+            clamp(nanToZero(InSpecAlbedo[base + 2u]), 0.0f, 1.0f));
+    }
+    return max(a, float3(demodEps, demodEps, demodEps));
 }
 
 float unpackE3M4From5Words(uint w3, uint4 w4_7, uint ch) {
@@ -107,6 +133,12 @@ void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 d
         float4 outVal;
 #if PYRAMID_TEMPORAL == 0
         outVal = loadSanitizedColor(int(hClamp), int(wClamp));
+        if (demodulate != 0u) {
+            uint2 packedAlb = packHalf4(float4(loadSanitizedEffAlbedo(int(hClamp), int(wClamp)), 1.0f));
+            if (h < imgH && w < imgW) OutHistAlbedo[h * imgW + w] = packedAlb;
+            float3 effAlb = unpackHalf4(packedAlb).xyz;
+            outVal.xyz = clamp(outVal.xyz / effAlb, 0.0f, OIDN_HLF_MAX);
+        }
 #else
         {
             // Load channels 12..31 in just 2 loads (1 scalar + 1 Load4) instead of 17 separate loads!
@@ -173,6 +205,46 @@ void cs_build_all(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 d
             float histWeight = oidnSigmoid(unpackE3M4From5Words(w3, w4_7, 29u)) * histGate * accumScale;
             float4 prevOut = unpackHalf4(InWarpedPrev[hClamp * imgW + wClamp]);
             outVal = resampled + histWeight * (prevOut - resampled);
+
+            if (demodulate != 0u) {
+                float3 resAlb = float3(0.0f, 0.0f, 0.0f);
+                [unroll]
+                for (int kh = 0; kh < 3; ++kh) {
+                    [unroll]
+                    for (int kw = 0; kw < 3; ++kw) {
+                        resAlb += loadSanitizedEffAlbedo(hSrc0 + kh - 1, wSrc0 + kw - 1) * (logits[uint(kh * 3 + kw)] * invSum);
+                    }
+                }
+                float3 effAlb = resAlb;
+                if (accumScale > 0.0f) {
+                    int hsClamp = clamp(hSrc0, 0, int(srcH) - 1);
+                    int wsClamp = clamp(wSrc0, 0, int(srcW) - 1);
+                    float4 mds = InDilatedMDS[uint(hsClamp) * srcW + uint(wsClamp)];
+                    float wPrev = float(wClamp) + mds.x * upscaleX;
+                    float hPrev = float(hClamp) + mds.y * upscaleY;
+                    float wPF = floor(wPrev);
+                    float hPF = floor(hPrev);
+                    float fx = wPrev - wPF;
+                    float fy = hPrev - hPF;
+                    int x0 = int(wPF);
+                    int y0 = int(hPF);
+                    if (x0 >= 0 && x0 < int(imgW) && y0 >= 0 && y0 < int(imgH)) {
+                        int x1 = min(x0 + 1, int(imgW) - 1);
+                        int y1 = min(y0 + 1, int(imgH) - 1);
+                        float3 a00 = unpackHalf4(InHistAlbedoPrev[uint(y0) * imgW + uint(x0)]).xyz;
+                        float3 a10 = unpackHalf4(InHistAlbedoPrev[uint(y0) * imgW + uint(x1)]).xyz;
+                        float3 a01 = unpackHalf4(InHistAlbedoPrev[uint(y1) * imgW + uint(x0)]).xyz;
+                        float3 a11 = unpackHalf4(InHistAlbedoPrev[uint(y1) * imgW + uint(x1)]).xyz;
+                        float3 prevAlb = lerp(lerp(a00, a10, fx), lerp(a01, a11, fx), fy);
+                        effAlb = resAlb + histWeight * (prevAlb - resAlb);
+                    }
+                }
+                effAlb = max(effAlb, float3(demodEps, demodEps, demodEps));
+                uint2 packedAlb = packHalf4(float4(effAlb, 1.0f));
+                if (h < imgH && w < imgW) OutHistAlbedo[h * imgW + w] = packedAlb;
+                effAlb = unpackHalf4(packedAlb).xyz;
+                outVal.xyz = clamp(outVal.xyz / effAlb, 0.0f, OIDN_HLF_MAX);
+            }
         }
 #endif
 

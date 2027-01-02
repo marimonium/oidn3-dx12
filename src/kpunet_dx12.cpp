@@ -117,14 +117,17 @@ struct Conv1x1FusedCB {
 
 struct PyramidCB {
   uint32_t imgW, imgH, srcW, srcH, tileW, tileH, imgC, temporal;
-  uint32_t featCPadded, dstW, dstH;
+  uint32_t featCPadded, demodulate, hasSpecAlbedo;
   float accumScale, jitterX, jitterY, invScaleX, invScaleY;
+  float upscaleX, upscaleY, demodEps;
+  uint32_t _pad0;
 };
 
 struct OutputFilterCB {
   uint32_t fineW, fineH, coarseW, coarseH;
   uint32_t imgW, imgH, imgC, K;
   uint32_t featCPadded, hasCoarse, isFinest, storeHistory;
+  uint32_t demodulate, _pad0, _pad1, _pad2;
 };
 
 } // namespace
@@ -133,6 +136,7 @@ struct Denoiser::Impl {
   Dx12Context ctx;
   FilterMode mode = FilterMode::Spatial;
   bool enableFusion = true;
+  bool enableDemodulate = false;
   uint32_t filterK = 5;
   float accumScale = 1.0f;
   float disoccThreshold = 0.0125f;
@@ -148,14 +152,17 @@ struct Denoiser::Impl {
   ComPtr<ID3D12PipelineState> psoConv3x3Ic128Oc128;
   ComPtr<ID3D12PipelineState> psoConv3x3Oc96;
   ComPtr<ID3D12PipelineState> psoConv3x3Oc64;
+  ComPtr<ID3D12PipelineState> psoConv3x3Oc48;
   ComPtr<ID3D12PipelineState> psoConv3x3UpSrc;
   ComPtr<ID3D12PipelineState> psoConv3x3UpSrcIc128Oc128;
   ComPtr<ID3D12PipelineState> psoConv3x3UpSrcOc96;
   ComPtr<ID3D12PipelineState> psoConv3x3UpSrcOc64;
+  ComPtr<ID3D12PipelineState> psoConv3x3UpSrcOc48;
   ComPtr<ID3D12PipelineState> psoConv1x1;
   ComPtr<ID3D12PipelineState> psoConv1x1M0Oc256;
   ComPtr<ID3D12PipelineState> psoConv1x1M1Oc128;
   ComPtr<ID3D12PipelineState> psoConv1x1M2Oc128;
+  ComPtr<ID3D12PipelineState> psoConv1x1FusedEnc96;
   ComPtr<ID3D12PipelineState> psoConv1x1FusedEnc128;
   ComPtr<ID3D12PipelineState> psoConv1x1FusedEnc192;
   ComPtr<ID3D12PipelineState> psoConv1x1FusedEnc256;
@@ -171,6 +178,7 @@ struct Denoiser::Impl {
   // Weights
   uint32_t embedInC = 0;
   uint32_t embedInCPadded = 16;
+  uint32_t embedMidC = 64;
   uint32_t embedOutC = 32;
   bool useThreadEmbed = false;
   GpuBuffer embedWeightA, embedBiasA, embedWeightB, embedBiasB;
@@ -192,9 +200,10 @@ struct Denoiser::Impl {
   // Autoexposure buffers
   GpuBuffer bufAeBins, bufAeSums, bufAeCounts, bufAeResult;
 
-  // Temporal recurrence buffers
+  // Temporal recurrence & optional demodulation buffers
   GpuBuffer bufDilatedMDS, bufPrevDepthA, bufPrevDepthB;
   GpuBuffer bufHistOutput, bufHistHidden, bufWarpedPrev, bufWarpedHid;
+  GpuBuffer bufDemodAlbedoA, bufDemodAlbedoB;
   int frameIndex = 0;
   float prevJitterX = 0.0f, prevJitterY = 0.0f;
   bool prevAutoExp = false;
@@ -340,6 +349,7 @@ struct Denoiser::Impl {
   void init(const DeviceConfig& config, FilterMode filterMode, const std::string& tzaPath) {
     mode = filterMode;
     enableFusion = config.enableFusion;
+    enableDemodulate = config.enableDemodulate;
     filterK = (mode == FilterMode::Temporal) ? 3u : 5u;
 
     ctx.init(config);
@@ -357,8 +367,8 @@ struct Denoiser::Impl {
     rsConv3x3      = ctx.createComputeRootSignature(5, 1, sizeof(Conv3x3CB) / 4);
     rsConv1x1      = ctx.createComputeRootSignature(5, 1, sizeof(Conv1x1CB) / 4);
     rsConv1x1Fused = ctx.createComputeRootSignature(10, 2, sizeof(Conv1x1FusedCB) / 4);
-    rsPyramid      = ctx.createComputeRootSignature(4, 6, sizeof(PyramidCB) / 4);
-    rsOutput       = ctx.createComputeRootSignature(3, 3, sizeof(OutputFilterCB) / 4);
+    rsPyramid      = ctx.createComputeRootSignature(8, 7, sizeof(PyramidCB) / 4);
+    rsOutput       = ctx.createComputeRootSignature(4, 3, sizeof(OutputFilterCB) / 4);
 
     psoAutoExpDown  = ctx.createComputePsoFromFile(rsAutoExp.Get(), dir + "autoexposure_downsample.dxil");
     psoAutoExpRed   = ctx.createComputePsoFromFile(rsAutoExp.Get(), dir + "autoexposure_reduce.dxil");
@@ -378,6 +388,8 @@ struct Denoiser::Impl {
           rsConv3x3.Get(), dir + "conv3x3_linalg_oc96_wave.dxil");
       psoConv3x3Oc64 = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg_oc64_wave.dxil");
+      psoConv3x3Oc48 = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + "conv3x3_linalg_oc48_wave.dxil");
       psoConv3x3UpSrc = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_wave.dxil");
       psoConv3x3UpSrcIc128Oc128 = ctx.createComputePsoFromFile(
@@ -386,6 +398,8 @@ struct Denoiser::Impl {
           rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_oc96_wave.dxil");
       psoConv3x3UpSrcOc64 = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_oc64_wave.dxil");
+      psoConv3x3UpSrcOc48 = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_oc48_wave.dxil");
       psoConv1x1 = ctx.createComputePsoFromFile(
           rsConv1x1.Get(), dir + "conv1x1_linalg_m0_oc128_wave.dxil");
       psoConv1x1M0Oc256 = ctx.createComputePsoFromFile(
@@ -394,6 +408,8 @@ struct Denoiser::Impl {
           rsConv1x1.Get(), dir + "conv1x1_linalg_m1_oc128_wave.dxil");
       psoConv1x1M2Oc128 = ctx.createComputePsoFromFile(
           rsConv1x1.Get(), dir + "conv1x1_linalg_m2_oc128_wave.dxil");
+      psoConv1x1FusedEnc96 = ctx.createComputePsoFromFile(
+          rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc96_wave.dxil");
       psoConv1x1FusedEnc128 = ctx.createComputePsoFromFile(
           rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc128_wave.dxil");
       psoConv1x1FusedEnc192 = ctx.createComputePsoFromFile(
@@ -457,39 +473,41 @@ struct Denoiser::Impl {
 
     embedInC = static_cast<uint32_t>(wA.dims[1]);
     embedInCPadded = roundUp(embedInC, 16u);
+    embedMidC = static_cast<uint32_t>(wA.dims[0]);
     embedOutC = static_cast<uint32_t>(wB.dims[0]);
-    const bool isLiteEmbed = (embedOutC == 16u && mode == FilterMode::Temporal);
+    const bool isLiteBEmbed = (embedMidC == 32u && embedOutC == 16u && mode == FilterMode::Temporal);
+    const bool isLiteEmbed  = (embedOutC == 16u && mode == FilterMode::Temporal);
+    const std::string embedVariantTag = (mode == FilterMode::Temporal)
+        ? (isLiteBEmbed ? "_temporal_mc32_oc16" : (isLiteEmbed ? "_temporal_oc16" : "_temporal"))
+        : "_spatial";
     if (isLiteEmbed) {
       if (useLinAlg && ctx.info().usingWaveScope) {
         psoEmbed = ctx.createComputePsoFromFile(
-            rsEmbed.Get(), dir + "embed_linalg_temporal_oc16_wave.dxil");
+            rsEmbed.Get(), dir + "embed_linalg" + embedVariantTag + "_wave.dxil");
       } else if (!useLinAlg) {
         psoEmbed = ctx.createComputePsoFromFile(
-            rsEmbed.Get(), dir + "embed_fallback_temporal_oc16.dxil");
+            rsEmbed.Get(), dir + "embed_fallback" + embedVariantTag + ".dxil");
       }
     }
-    auto wAPack = repackWeight1x1F16(wA, static_cast<int>(embedInCPadded), 64);
-    auto wBPack = repackWeight1x1F16(wB, 64, static_cast<int>(embedOutC));
+    auto wAPack = repackWeight1x1F16(wA, static_cast<int>(embedInCPadded), static_cast<int>(embedMidC));
+    auto wBPack = repackWeight1x1F16(wB, static_cast<int>(embedMidC), static_cast<int>(embedOutC));
 
     useThreadEmbed = false;
     if (config.enableThreadMulOptF16 && useLinAlg && ctx.info().usingWaveScope &&
         ctx.info().supportsThreadMulOptF16) {
       GpuBuffer mulA, mulB;
       uint32_t szA = 0, szB = 0;
-      // wAPack is [IC_padded][64] RowMajor == [64][IC_padded] ColumnMajor (stride = 64 * 2)
+      // wAPack is [IC_padded][embedMidC] RowMajor == [embedMidC][IC_padded] ColumnMajor (stride = embedMidC * 2)
       bool okA = ctx.convertMatrixToMulOptimal(
-          wAPack.data(), 64u, embedInCPadded, 2u, false,
-          D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR, 64u * 2u, mulA, szA);
+          wAPack.data(), embedMidC, embedInCPadded, 2u, false,
+          D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR, embedMidC * 2u, mulA, szA);
       bool okB = okA && ctx.convertMatrixToMulOptimal(
-          wBPack.data(), embedOutC, 64u, 2u, false,
+          wBPack.data(), embedOutC, embedMidC, 2u, false,
           D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR, embedOutC * 2u, mulB, szB);
       if (okA && okB) {
         try {
-          const std::string modeTag = (mode == FilterMode::Temporal)
-              ? (isLiteEmbed ? "_temporal_oc16" : "_temporal")
-              : "_spatial";
           psoEmbed = ctx.createComputePsoFromFile(
-              rsEmbed.Get(), dir + "embed_linalg" + modeTag + "_thread.dxil");
+              rsEmbed.Get(), dir + "embed_linalg" + embedVariantTag + "_thread.dxil");
           embedWeightA = std::move(mulA);
           embedWeightB = std::move(mulB);
           useThreadEmbed = true;
@@ -512,8 +530,8 @@ struct Denoiser::Impl {
         ctx.uploadBufferSync(embedWeightA, wAF32.data(), wAF32.size() * sizeof(float));
         ctx.uploadBufferSync(embedWeightB, wBF32.data(), wBF32.size() * sizeof(float));
       } else {
-        embedWeightA = uploadAndConvertWeight(wAPack.data(), embedInCPadded, 64u, 2u, 1u);
-        embedWeightB = uploadAndConvertWeight(wBPack.data(), 64u, embedOutC, 2u, 1u);
+        embedWeightA = uploadAndConvertWeight(wAPack.data(), embedInCPadded, embedMidC, 2u, 1u);
+        embedWeightB = uploadAndConvertWeight(wBPack.data(), embedMidC, embedOutC, 2u, 1u);
       }
     }
     embedBiasA   = ctx.createDefaultBuffer(bA.bytes.size(), false);
@@ -633,6 +651,8 @@ struct Denoiser::Impl {
       bufWarpedPrev = ctx.createDefaultBuffer(dstPix * 4 * sizeof(uint16_t), true);
       bufWarpedHid  = ctx.createDefaultBuffer(dstPix * 4 * sizeof(uint16_t), true);
     }
+    bufDemodAlbedoA = ctx.createDefaultBuffer(dstPix * 4 * sizeof(uint16_t), true);
+    bufDemodAlbedoB = ctx.createDefaultBuffer(dstPix * 4 * sizeof(uint16_t), true);
 
     // U-Net level sizes (add 64 extra padding pixels to every U8 activation buffer so tiled loads never read OOB)
     auto makeActBuf = [&](uint32_t h, uint32_t w, uint32_t c) {
@@ -688,6 +708,10 @@ struct Denoiser::Impl {
       ctx.zeroBuffer(bufPrevDepthA);
       ctx.zeroBuffer(bufPrevDepthB);
     }
+    if (bufDemodAlbedoA.resource) {
+      ctx.zeroBuffer(bufDemodAlbedoA);
+      ctx.zeroBuffer(bufDemodAlbedoB);
+    }
   }
 
   void dispatchConv3x3(const char* passName, GpuBuffer& src, GpuBuffer* upSrc, const ConvWeightsGpu& w,
@@ -702,17 +726,20 @@ struct Denoiser::Impl {
     Conv3x3CB cb{ H, W, w.IC, w.OC, upSrc ? 1u : 0u, upH, upW, 0u };
     const bool useOc96 = ctx.info().usingLinAlg && ctx.info().usingWaveScope && (w.OC % 96u == 0u);
     const bool useOc64 = ctx.info().usingLinAlg && ctx.info().usingWaveScope && !useOc96 && (w.OC == 64u);
+    const bool useOc48 = ctx.info().usingLinAlg && ctx.info().usingWaveScope && !useOc96 && (w.OC == 48u);
     cmd->SetComputeRootSignature(rsConv3x3.Get());
     ID3D12PipelineState* conv3x3Pso = psoConv3x3.Get();
     if (ctx.info().usingLinAlg && ctx.info().usingWaveScope) {
       if (upSrc) {
         if (useOc96)                              conv3x3Pso = psoConv3x3UpSrcOc96.Get();
         else if (useOc64)                         conv3x3Pso = psoConv3x3UpSrcOc64.Get();
+        else if (useOc48)                         conv3x3Pso = psoConv3x3UpSrcOc48.Get();
         else if (w.IC == 128u && w.OC == 128u)    conv3x3Pso = psoConv3x3UpSrcIc128Oc128.Get();
         else                                      conv3x3Pso = psoConv3x3UpSrc.Get();
       } else {
         if (useOc96)                              conv3x3Pso = psoConv3x3Oc96.Get();
         else if (useOc64)                         conv3x3Pso = psoConv3x3Oc64.Get();
+        else if (useOc48)                         conv3x3Pso = psoConv3x3Oc48.Get();
         else if (w.IC == 32u && w.OC == 128u)     conv3x3Pso = psoConv3x3Ic32Oc128.Get();
         else if (w.IC == 128u && w.OC == 128u)    conv3x3Pso = psoConv3x3Ic128Oc128.Get();
         else                                      conv3x3Pso = psoConv3x3.Get();
@@ -729,7 +756,7 @@ struct Denoiser::Impl {
 
     if (ctx.info().usingLinAlg) {
       if (ctx.info().usingWaveScope) {
-        const uint32_t ocTile = useOc96 ? 96u : (useOc64 ? 64u : 128u);
+        const uint32_t ocTile = useOc96 ? 96u : (useOc64 ? 64u : (useOc48 ? 48u : 128u));
         cmd->Dispatch(ceilDiv(W, 16u), ceilDiv(H, 8u), ceilDiv(w.OC, ocTile));
       } else {
         cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OC, 16u), 1);
@@ -856,10 +883,12 @@ struct Denoiser::Impl {
     std::string p(name);
     dispatchConv3x3((p + ".spat_conv").c_str(), in, nullptr, blk.spat, bufTmpSpat, H, W, 0, 0);
     if (enableFusion && (!ctx.info().usingLinAlg || ctx.info().usingWaveScope) &&
-        ((blk.expd.IC == 64u && blk.expd.OC == 128u && blk.proj.OC == 64u) ||
+        ((ctx.info().usingLinAlg && blk.expd.IC == 48u && blk.expd.OC == 96u && blk.proj.OC == 48u) ||
+         (blk.expd.IC == 64u && blk.expd.OC == 128u && blk.proj.OC == 64u) ||
          (blk.expd.IC == 96u && blk.expd.OC == 192u && blk.proj.OC == 96u) ||
          (blk.expd.IC == 128u && blk.expd.OC == 256u && blk.proj.OC == 128u))) {
-      ID3D12PipelineState* pso = (blk.expd.OC == 128u) ? psoConv1x1FusedEnc128.Get()
+      ID3D12PipelineState* pso = (blk.expd.OC == 96u)  ? psoConv1x1FusedEnc96.Get()
+                               : (blk.expd.OC == 128u) ? psoConv1x1FusedEnc128.Get()
                                : (blk.expd.OC == 192u) ? psoConv1x1FusedEnc192.Get()
                                                        : psoConv1x1FusedEnc256.Get();
       dispatchConv1x1Fused((p + ".fused_expd_proj_pool").c_str(), pso,
@@ -1160,6 +1189,10 @@ struct Denoiser::Impl {
     runDecBlock("dec0", dec0, bufSkip0, bufDec1Out,  nullptr,     bufFe[0], h0, w0);
 
     // 7. Single-Pass InputPyramid (builds L0..L4 in ONE 16x16 dispatch via LDS reduction!)
+    const bool activeDemod = enableDemodulate && io.hasAlbedo && (imgC >= 3u);
+    const bool evenDemod = (frameIndex % 2 == 0);
+    GpuBuffer& demodPrevBuf = evenDemod ? bufDemodAlbedoA : bufDemodAlbedoB;
+    GpuBuffer& demodCurrBuf = evenDemod ? bufDemodAlbedoB : bufDemodAlbedoA;
     {
       ctx.beginPass("input_pyramid");
       if (mode == FilterMode::Temporal) {
@@ -1168,6 +1201,10 @@ struct Denoiser::Impl {
         ctx.queueTransition(bufWarpedHid, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ctx.queueTransition(bufHistHidden, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
+      if (activeDemod) {
+        ctx.queueTransition(demodPrevBuf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ctx.queueTransition(demodCurrBuf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      }
       for (int lvl = 0; lvl < 5; ++lvl)
         ctx.queueTransition(bufPyr[lvl], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       ctx.flushBarriers();
@@ -1175,22 +1212,31 @@ struct Denoiser::Impl {
       PyramidCB cb{
         imgW, imgH, srcW, srcH, tileW, tileH, imgC,
         (mode == FilterMode::Temporal) ? 1u : 0u,
-        dec0.featCPadded, 0u, 0u, frameAccumScale,
-        p.jitterX, p.jitterY, invScaleX, invScaleY
+        dec0.featCPadded,
+        activeDemod ? 1u : 0u,
+        (mode == FilterMode::Temporal && io.specAlbedo != 0) ? 1u : 0u,
+        frameAccumScale,
+        p.jitterX, p.jitterY, invScaleX, invScaleY,
+        upscaleX, upscaleY, 0.05f, 0u
       };
       cmd->SetComputeRootSignature(rsPyramid.Get());
       cmd->SetPipelineState(psoPyrBuildAll.Get());
       cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
-      cmd->SetComputeRootShaderResourceView(1, io.color);
-      cmd->SetComputeRootShaderResourceView(2, (mode == FilterMode::Temporal) ? bufFe[0].gpuAddress() : dummyBuf.gpuAddress());
-      cmd->SetComputeRootShaderResourceView(3, (mode == FilterMode::Temporal) ? bufWarpedPrev.gpuAddress() : dummyBuf.gpuAddress());
-      cmd->SetComputeRootShaderResourceView(4, (mode == FilterMode::Temporal) ? bufWarpedHid.gpuAddress()  : dummyBuf.gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(5, bufPyr[0].gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(6, bufPyr[1].gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(7, bufPyr[2].gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(8, bufPyr[3].gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(9, bufPyr[4].gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(10, (mode == FilterMode::Temporal) ? bufHistHidden.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(1,  io.color);
+      cmd->SetComputeRootShaderResourceView(2,  (mode == FilterMode::Temporal) ? bufFe[0].gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(3,  (mode == FilterMode::Temporal) ? bufWarpedPrev.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(4,  (mode == FilterMode::Temporal) ? bufWarpedHid.gpuAddress()  : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(5,  activeDemod ? io.albedo : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(6,  (activeDemod && mode == FilterMode::Temporal) ? io.specAlbedo : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(7,  (activeDemod && mode == FilterMode::Temporal) ? bufDilatedMDS.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(8,  activeDemod ? demodPrevBuf.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(9,  bufPyr[0].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(10, bufPyr[1].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(11, bufPyr[2].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(12, bufPyr[3].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(13, bufPyr[4].gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(14, (mode == FilterMode::Temporal) ? bufHistHidden.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(15, activeDemod ? demodCurrBuf.gpuAddress() : dummyBuf.gpuAddress());
       cmd->Dispatch(ceilDiv(tileW, 16u), ceilDiv(tileH, 16u), 1);
       ctx.endPass();
     }
@@ -1213,6 +1259,8 @@ struct Denoiser::Impl {
       if (lvl > 0) {
         ctx.queueTransition(bufFilt[lvl], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       } else {
+        if (activeDemod)
+          ctx.queueTransition(demodCurrBuf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (io.transitionInternalIO)
           ctx.queueTransition(bufOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (mode == FilterMode::Temporal)
@@ -1223,15 +1271,17 @@ struct Denoiser::Impl {
       OutputFilterCB cb{
         fw, fh, cw, ch, imgW, imgH, imgC, filterK,
         fePads[lvl], (lvl < 4) ? 1u : 0u, (lvl == 0) ? 1u : 0u,
-        (lvl == 0 && mode == FilterMode::Temporal) ? 1u : 0u
+        (lvl == 0 && mode == FilterMode::Temporal) ? 1u : 0u,
+        (lvl == 0 && activeDemod) ? 1u : 0u, 0u, 0u, 0u
       };
       cmd->SetComputeRoot32BitConstants(0, sizeof(cb) / 4, &cb, 0);
       cmd->SetComputeRootShaderResourceView(1, bufPyr[lvl].gpuAddress());
       cmd->SetComputeRootShaderResourceView(2, (lvl < 4) ? bufFilt[lvl + 1].gpuAddress() : dummyBuf.gpuAddress());
       cmd->SetComputeRootShaderResourceView(3, bufFe[lvl].gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(4, (lvl > 0) ? bufFilt[lvl].gpuAddress() : dummyBuf.gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(5, (lvl == 0) ? io.output : dummyBuf.gpuAddress());
-      cmd->SetComputeRootUnorderedAccessView(6, (lvl == 0 && mode == FilterMode::Temporal) ? bufHistOutput.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootShaderResourceView(4, (lvl == 0 && activeDemod) ? demodCurrBuf.gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(5, (lvl > 0) ? bufFilt[lvl].gpuAddress() : dummyBuf.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(6, (lvl == 0) ? io.output : dummyBuf.gpuAddress());
+      cmd->SetComputeRootUnorderedAccessView(7, (lvl == 0 && mode == FilterMode::Temporal) ? bufHistOutput.gpuAddress() : dummyBuf.gpuAddress());
 
       uint32_t dispW = (lvl == 0) ? imgW : fw;
       uint32_t dispH = (lvl == 0) ? imgH : fh;
@@ -1392,6 +1442,17 @@ void Denoiser::recordGpu(ID3D12GraphicsCommandList* cmdList, const GpuFrameInput
 
 void Denoiser::resetHistory() {
   impl->resetHistory();
+}
+
+void Denoiser::setDemodulate(bool enable) {
+  if (impl->enableDemodulate != enable) {
+    impl->enableDemodulate = enable;
+    impl->resetHistory();
+  }
+}
+
+bool Denoiser::getDemodulate() const {
+  return impl->enableDemodulate;
 }
 
 const std::vector<PassTiming>& Denoiser::getLastPassTimings() const {

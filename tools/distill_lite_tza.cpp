@@ -487,26 +487,18 @@ void runConvForward(const BatchU8& src, const ConvLayer& layer, const BatchU8* r
   });
 }
 
-// Forward InputEmbed (FP16 conv_a + ReLU + conv_b + round/clamp + 2x2 pixel-unshuffle)
-BatchU8 runEmbedForward(const BatchF32& feIn, const TzaArchive& tza, const std::vector<int>& mcbKeep) {
-  const auto& wA = tza.get("embed.conv_a.weight");
-  const auto& bA = tza.get("embed.conv_a.bias");
-  const auto& wB = tza.get("embed.conv_b.weight");
-  const auto& bB = tza.get("embed.conv_b.bias");
-  const int IC = wA.dims[1]; // 26
-  const int MC = wA.dims[0]; // 64
-  const int newOC = static_cast<int>(mcbKeep.size());
+// Forward InputEmbed with arbitrary custom FP16 conv_a [midC x 26] & conv_b [newOC x midC] weights
+BatchU8 runEmbedForwardCustomAB(const BatchF32& feIn, int midC,
+                                const std::vector<uint16_t>& wAHalf,
+                                const std::vector<float>& bAFloat,
+                                int newOC, const std::vector<uint16_t>& wBHalf,
+                                const std::vector<float>& bBFloat) {
+  const int IC = feIn.C; // 26
+  std::vector<float> wfA(static_cast<size_t>(midC) * IC);
+  for (int i = 0; i < midC * IC; ++i) wfA[i] = halfToFloat(wAHalf[i]);
 
-  std::vector<float> wfA(MC * IC), bfA(MC);
-  for (int i = 0; i < MC * IC; ++i) wfA[i] = halfToFloat(wA.asHalfBits()[i]);
-  std::memcpy(bfA.data(), bA.asFloat(), MC * sizeof(float));
-
-  std::vector<float> wfB(newOC * MC), bfB(newOC);
-  for (int no = 0; no < newOC; ++no) {
-    int oc = mcbKeep[no];
-    for (int m = 0; m < MC; ++m) wfB[no * MC + m] = halfToFloat(wB.asHalfBits()[oc * MC + m]);
-    bfB[no] = bB.asFloat()[oc];
-  }
+  std::vector<float> wfB(static_cast<size_t>(newOC) * midC);
+  for (int i = 0; i < newOC * midC; ++i) wfB[i] = halfToFloat(wBHalf[i]);
 
   const int B = feIn.B, H = feIn.H, W = feIn.W;
   const int hH = H >> 1, hW = W >> 1;
@@ -522,24 +514,574 @@ BatchU8 runEmbedForward(const BatchF32& feIn, const TzaArchive& tza, const std::
         int h = hh * 2 + (sub >> 1);
         int w = hw * 2 + (sub & 1);
         const float* x = feIn.pix(b, h, w);
-        for (int m = 0; m < MC; ++m) {
-          float acc = bfA[m];
+        for (int m = 0; m < midC; ++m) {
+          float acc = bAFloat[m];
           const float* wr = &wfA[m * IC];
           for (int ic = 0; ic < IC; ++ic) acc += x[ic] * wr[ic];
           mid[m] = roundToHalf(std::max(acc, 0.0f));
         }
         for (int no = 0; no < newOC; ++no) {
-          float acc = bfB[no];
-          const float* wr = &wfB[no * MC];
+          float acc = bBFloat[no];
+          const float* wr = &wfB[no * midC];
           __m256 vacc = _mm256_setzero_ps();
-          for (int m = 0; m < MC; m += 8) {
+          int m = 0;
+          for (; m + 8 <= midC; m += 8) {
             vacc = _mm256_fmadd_ps(_mm256_loadu_ps(mid + m), _mm256_loadu_ps(wr + m), vacc);
           }
           alignas(32) float tmp[8];
           _mm256_store_ps(tmp, vacc);
           acc += (tmp[0] + tmp[1] + tmp[2] + tmp[3]) + (tmp[4] + tmp[5] + tmp[6] + tmp[7]);
+          for (; m < midC; ++m) acc += mid[m] * wr[m];
           dst[no * 4 + sub] = static_cast<uint8_t>(std::clamp(roundEven(acc), 0.0f, 255.0f));
         }
+      }
+    }
+  });
+  return out;
+}
+
+// Forward InputEmbed with Teacher conv_a [64 x 26] & arbitrary custom FP16 conv_b [newOC x 64]
+BatchU8 runEmbedForwardCustom(const BatchF32& feIn, const TzaArchive& tza,
+                              int newOC, const std::vector<uint16_t>& wBHalf,
+                              const std::vector<float>& bBFloat) {
+  const auto& wA = tza.get("embed.conv_a.weight");
+  const auto& bA = tza.get("embed.conv_a.bias");
+  const int MC = wA.dims[0];
+  std::vector<uint16_t> wAH(wA.asHalfBits(), wA.asHalfBits() + wA.numElements());
+  std::vector<float> bAF(bA.asFloat(), bA.asFloat() + bA.numElements());
+  return runEmbedForwardCustomAB(feIn, MC, wAH, bAF, newOC, wBHalf, bBFloat);
+}
+
+// Forward InputEmbed (FP16 conv_a + ReLU + sliced conv_b + round/clamp + 2x2 pixel-unshuffle)
+BatchU8 runEmbedForward(const BatchF32& feIn, const TzaArchive& tza, const std::vector<int>& mcbKeep) {
+  const auto& wB = tza.get("embed.conv_b.weight");
+  const auto& bB = tza.get("embed.conv_b.bias");
+  const int MC = wB.dims[1];
+  const int newOC = static_cast<int>(mcbKeep.size());
+  std::vector<uint16_t> subW(newOC * MC);
+  std::vector<float> subB(newOC);
+  for (int no = 0; no < newOC; ++no) {
+    int oc = mcbKeep[no];
+    std::memcpy(&subW[no * MC], &wB.asHalfBits()[oc * MC], MC * sizeof(uint16_t));
+    subB[no] = bB.asFloat()[oc];
+  }
+  return runEmbedForwardCustom(feIn, tza, newOC, subW, subB);
+}
+
+// Exact Cyclic Jacobi Symmetric Eigensolver for small dense matrices (e.g. 32x32), sorted descending
+void jacobiEigenSymmetric(const std::vector<double>& Ain, int n,
+                          std::vector<double>& eigVals, std::vector<double>& eigVecs) {
+  std::vector<double> A = Ain;
+  eigVecs.assign(static_cast<size_t>(n) * n, 0.0);
+  for (int i = 0; i < n; ++i) eigVecs[static_cast<size_t>(i) * n + i] = 1.0;
+
+  for (int sweep = 0; sweep < 64; ++sweep) {
+    double offDiag = 0.0;
+    for (int p = 0; p < n; ++p)
+      for (int q = p + 1; q < n; ++q)
+        offDiag += A[static_cast<size_t>(p) * n + q] * A[static_cast<size_t>(p) * n + q];
+    if (offDiag < 1e-24) break;
+
+    for (int p = 0; p < n; ++p) {
+      for (int q = p + 1; q < n; ++q) {
+        double apq = A[static_cast<size_t>(p) * n + q];
+        if (std::fabs(apq) < 1e-15) continue;
+        double app = A[static_cast<size_t>(p) * n + p];
+        double aqq = A[static_cast<size_t>(q) * n + q];
+        double tau = (aqq - app) / (2.0 * apq);
+        double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+        double c = 1.0 / std::sqrt(1.0 + t * t);
+        double s = t * c;
+        A[static_cast<size_t>(p) * n + p] = app - t * apq;
+        A[static_cast<size_t>(q) * n + q] = aqq + t * apq;
+        A[static_cast<size_t>(p) * n + q] = 0.0;
+        A[static_cast<size_t>(q) * n + p] = 0.0;
+        for (int r = 0; r < n; ++r) {
+          if (r == p || r == q) continue;
+          double arp = A[static_cast<size_t>(r) * n + p];
+          double arq = A[static_cast<size_t>(r) * n + q];
+          A[static_cast<size_t>(r) * n + p] = A[static_cast<size_t>(p) * n + r] = c * arp - s * arq;
+          A[static_cast<size_t>(r) * n + q] = A[static_cast<size_t>(q) * n + r] = s * arp + c * arq;
+        }
+        for (int r = 0; r < n; ++r) {
+          double vrp = eigVecs[static_cast<size_t>(r) * n + p];
+          double vrq = eigVecs[static_cast<size_t>(r) * n + q];
+          eigVecs[static_cast<size_t>(r) * n + p] = c * vrp - s * vrq;
+          eigVecs[static_cast<size_t>(r) * n + q] = s * vrp + c * vrq;
+        }
+      }
+    }
+  }
+
+  std::vector<int> order(n);
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](int a, int b) {
+    return A[static_cast<size_t>(a) * n + a] > A[static_cast<size_t>(b) * n + b];
+  });
+  eigVals.resize(n);
+  std::vector<double> sortedVecs(static_cast<size_t>(n) * n);
+  for (int col = 0; col < n; ++col) {
+    int srcCol = order[col];
+    eigVals[col] = A[static_cast<size_t>(srcCol) * n + srcCol];
+    for (int row = 0; row < n; ++row)
+      sortedVecs[static_cast<size_t>(row) * n + col] = eigVecs[static_cast<size_t>(row) * n + srcCol];
+  }
+  eigVecs.swap(sortedVecs);
+}
+
+// Accumulates 32x32 pre-unshuffle channel Gram matrix M[c1, c2] = sum_{oc, tap, sub} W[oc, tap, 4*c1+sub] * W[oc, tap, 4*c2+sub]
+void accumulateConsumerGram32(const TzaArchive& tza, const std::string& prefix,
+                              double weight, std::vector<double>& M32) {
+  const auto& w = tza.get(prefix + ".weight");
+  const auto& s = tza.get(prefix + ".scale");
+  const int OC = w.dims[0], IC = w.dims[1], K = w.dims[2] * w.dims[3];
+  if (IC != 128) return;
+  const int8_t* wp = w.asInt8();
+  const float* sp  = s.asFloat();
+  std::vector<double> local(32 * 32, 0.0);
+  for (int oc = 0; oc < OC; ++oc) {
+    double sc = sp[oc];
+    for (int k = 0; k < K; ++k) {
+      for (int sub = 0; sub < 4; ++sub) {
+        double v[32];
+        for (int c = 0; c < 32; ++c)
+          v[c] = static_cast<double>(wp[(static_cast<size_t>(oc) * 128 + (c * 4 + sub)) * K + k]) * sc;
+        for (int c1 = 0; c1 < 32; ++c1)
+          for (int c2 = c1; c2 < 32; ++c2)
+            local[c1 * 32 + c2] += v[c1] * v[c2];
+      }
+    }
+  }
+  double tr = 0.0;
+  for (int c = 0; c < 32; ++c) tr += local[c * 32 + c];
+  double norm = (tr > 1e-12) ? (weight / tr) : 0.0;
+  for (int c1 = 0; c1 < 32; ++c1) {
+    for (int c2 = c1; c2 < 32; ++c2) {
+      double val = local[c1 * 32 + c2] * norm;
+      M32[c1 * 32 + c2] += val;
+      if (c1 != c2) M32[c2 * 32 + c1] += val;
+    }
+  }
+}
+
+struct DistilledEmbedB {
+  std::vector<uint16_t> wHalf;    // [K x 64] FP16
+  std::vector<float>    bFloat;   // [K] F32
+  std::vector<double>   P;        // [K x 32] projection matrix on 32 Teacher mcb channels
+  std::vector<double>   alpha;    // [K] shared amplitude scale (preserves exact skip0 + dec1 ratio in satAddU8!)
+  std::vector<double>   betaSkip; // [K] offset for skip0 -> [4..124]
+  std::vector<double>   betaDec1; // [K] offset for dec1  -> [4..124]
+};
+
+// Hybrid Exact-Sparse + Residual Reduced-Rank Regression (RRR) Distillation of embed.conv_b (64 -> K=16 FP16):
+//   - Keeps top K_exact=12 sparse Teacher ReLU channels bit-exact (0% fit noise, 100% ReLU zero-gate sparsity
+//     preserved for disocclusions OC=13, moving highlights OC=1,16, ghost rejection OC=27, albedo OC=22!)
+//   - Compresses the remaining (32 - K_exact)=20 dropped channels (including Normal OC=11, SpecAlbedo OC=14, etc.)
+//     into K_rrr = (K - K_exact) = 4 optimal Consumer-Metric RRR FP16 channels instead of discarding them!
+DistilledEmbedB distillEmbedConvB_RRR(const BatchF32& feIn,
+                                      const BatchU8& tDec1OutU,
+                                      const TzaArchive& tza,
+                                      const std::vector<int>& mcaKeep,
+                                      const std::vector<int>& exactKeep,
+                                      const std::vector<double>& chBoost32,
+                                      int K,
+                                      double ridgeLambda) {
+  const auto& wA = tza.get("embed.conv_a.weight");
+  const auto& bA = tza.get("embed.conv_a.bias");
+  const auto& wB = tza.get("embed.conv_b.weight");
+  const auto& bB = tza.get("embed.conv_b.bias");
+  const int IC = wA.dims[1]; // 26
+  const int MCt = wA.dims[0]; // 64 (Teacher)
+  const int MC  = static_cast<int>(mcaKeep.size()); // 64 (Lite-A) or 32 (Lite-B)
+  const int OC = wB.dims[0]; // 32
+  const int Kexact = static_cast<int>(exactKeep.size());
+  const int Krrr   = K - Kexact;
+
+  std::vector<bool> isKept(OC, false);
+  for (int c : exactKeep) isKept[c] = true;
+  std::vector<int> dropIdx;
+  for (int c = 0; c < OC; ++c) if (!isKept[c]) dropIdx.push_back(c);
+  const int ND = static_cast<int>(dropIdx.size()); // 20 dropped channels
+
+  std::vector<float> wfA(MCt * IC), bfA(MCt), wfB(OC * MCt), bfB(OC);
+  for (int i = 0; i < MCt * IC; ++i) wfA[i] = halfToFloat(wA.asHalfBits()[i]);
+  std::memcpy(bfA.data(), bA.asFloat(), MCt * sizeof(float));
+  for (int i = 0; i < OC * MCt; ++i) wfB[i] = halfToFloat(wB.asHalfBits()[i]);
+  std::memcpy(bfB.data(), bB.asFloat(), OC * sizeof(float));
+
+  const size_t Npix = static_cast<size_t>(feIn.B) * feIn.H * feIn.W;
+  std::vector<float> midAll(Npix * MC);
+  std::vector<float> uDropAll(Npix * ND);
+  std::vector<float> uExactAll(MC < MCt ? Npix * Kexact : 0);
+
+  // 1. Compute exact post-ReLU FP16 Student mid[MC] and post-clamp Teacher u_T (from full MCt=64!)
+  parallelFor(feIn.B * feIn.H, [&](int bh) {
+    int b = bh / feIn.H, h = bh % feIn.H;
+    float midT[64];
+    for (int w = 0; w < feIn.W; ++w) {
+      size_t pIdx = (static_cast<size_t>(b) * feIn.H + h) * feIn.W + w;
+      const float* x = feIn.pix(b, h, w);
+      float* mid = &midAll[pIdx * MC];
+      float* uD  = &uDropAll[pIdx * ND];
+      for (int m = 0; m < MCt; ++m) {
+        float acc = bfA[m];
+        const float* wr = &wfA[m * IC];
+        for (int ic = 0; ic < IC; ++ic) acc += x[ic] * wr[ic];
+        midT[m] = roundToHalf(std::max(acc, 0.0f));
+      }
+      for (int sm = 0; sm < MC; ++sm) mid[sm] = midT[mcaKeep[sm]];
+      for (int d = 0; d < ND; ++d) {
+        int oc = dropIdx[d];
+        float acc = bfB[oc];
+        const float* wr = &wfB[oc * MCt];
+        for (int m = 0; m < MCt; ++m) acc += midT[m] * wr[m];
+        uD[d] = std::clamp(roundEven(acc), 0.0f, 255.0f);
+      }
+      if (MC < MCt) {
+        float* uE = &uExactAll[pIdx * Kexact];
+        for (int je = 0; je < Kexact; ++je) {
+          int oc = exactKeep[je];
+          float acc = bfB[oc];
+          const float* wr = &wfB[oc * MCt];
+          for (int m = 0; m < MCt; ++m) acc += midT[m] * wr[m];
+          uE[je] = acc; // pre-clamp logit target preserves exact ReLU zero-gate boundary!
+        }
+      }
+    }
+  });
+
+  // 2. Full-rank linear projection u_hat [65 -> ND] on the dropped channels
+  const int Dp = MC + 1;
+  std::vector<double> Am(Dp * Dp, 0.0), Bm(Dp * ND, 0.0);
+  {
+    const int nTh = std::max(1, std::min(feIn.B, static_cast<int>(std::thread::hardware_concurrency())));
+    std::vector<std::vector<double>> tA(nTh, std::vector<double>(Dp * Dp, 0.0));
+    std::vector<std::vector<double>> tB(nTh, std::vector<double>(Dp * ND, 0.0));
+    parallelFor(nTh, [&](int t) {
+      size_t p0 = (Npix * t) / nTh, p1 = (Npix * (t + 1)) / nTh;
+      std::vector<double> x(Dp), y(ND);
+      for (size_t p = p0; p < p1; ++p) {
+        const float* m = &midAll[p * MC];
+        const float* u = &uDropAll[p * ND];
+        for (int i = 0; i < MC; ++i) x[i] = m[i];
+        x[MC] = 1.0;
+        for (int c = 0; c < ND; ++c) y[c] = u[c];
+        for (int i = 0; i < Dp; ++i) {
+          if (x[i] == 0.0) continue;
+          axpyF64_AVX2(&tA[t][i * Dp + i], &x[i], x[i], Dp - i);
+          axpyF64_AVX2(&tB[t][i * ND], y.data(), x[i], ND);
+        }
+      }
+    });
+    for (int t = 0; t < nTh; ++t) {
+      axpyF64_AVX2(Am.data(), tA[t].data(), 1.0, Dp * Dp);
+      axpyF64_AVX2(Bm.data(), tB[t].data(), 1.0, Dp * ND);
+    }
+    for (int i = 0; i < Dp; ++i)
+      for (int j = i + 1; j < Dp; ++j) Am[j * Dp + i] = Am[i * Dp + j];
+  }
+  double invNAm = 1.0 / std::max(Am[MC * Dp + MC], 1.0);
+  double meanDiag = 0.0;
+  for (int i = 0; i < MC; ++i)
+    meanDiag += std::max(0.0, Am[i * Dp + i] - Am[MC * Dp + i] * Am[MC * Dp + i] * invNAm);
+  meanDiag /= MC;
+  std::vector<double> AmReg = Am, Wfull = Bm;
+  for (int i = 0; i < MC; ++i) AmReg[i * Dp + i] += 1e-4 * std::max(meanDiag, 1.0);
+  AmReg[MC * Dp + MC] += 1e-6;
+  solveCholeskySPD(AmReg, Wfull, Dp, ND); // Wfull [65 x ND]
+
+  // 3. Build joint ND x ND covariance Sigma on dropped channels
+  std::vector<double> meanU(ND, 0.0), covU(ND * ND, 0.0);
+  for (size_t p = 0; p < Npix; ++p) {
+    const float* m = &midAll[p * MC];
+    double uh[32];
+    for (int c = 0; c < ND; ++c) {
+      double s = Wfull[MC * ND + c];
+      for (int i = 0; i < MC; ++i) s += m[i] * Wfull[i * ND + c];
+      uh[c] = s;
+      meanU[c] += s;
+    }
+    for (int c1 = 0; c1 < ND; ++c1)
+      for (int c2 = c1; c2 < ND; ++c2)
+        covU[c1 * ND + c2] += uh[c1] * uh[c2];
+  }
+  for (int c = 0; c < ND; ++c) meanU[c] /= Npix;
+  for (int c1 = 0; c1 < ND; ++c1) {
+    for (int c2 = c1; c2 < ND; ++c2) {
+      covU[c1 * ND + c2] = covU[c1 * ND + c2] / Npix - meanU[c1] * meanU[c2];
+      covU[c2 * ND + c1] = covU[c1 * ND + c2];
+    }
+  }
+
+  const size_t Ndec1Pix = static_cast<size_t>(tDec1OutU.B) * tDec1OutU.H * tDec1OutU.W;
+  const size_t Ndec1 = Ndec1Pix * 4;
+  std::vector<double> meanD(ND, 0.0), covD(ND * ND, 0.0);
+  for (size_t q = 0; q < Ndec1Pix; ++q) {
+    const uint8_t* dp = &tDec1OutU.data[q * 128];
+    for (int sub = 0; sub < 4; ++sub) {
+      double dv[32];
+      for (int c = 0; c < ND; ++c) { dv[c] = dp[dropIdx[c] * 4 + sub]; meanD[c] += dv[c]; }
+      for (int c1 = 0; c1 < ND; ++c1)
+        for (int c2 = c1; c2 < ND; ++c2)
+          covD[c1 * ND + c2] += dv[c1] * dv[c2];
+    }
+  }
+  for (int c = 0; c < ND; ++c) meanD[c] /= Ndec1;
+  for (int c1 = 0; c1 < ND; ++c1) {
+    for (int c2 = c1; c2 < ND; ++c2) {
+      covD[c1 * ND + c2] = covD[c1 * ND + c2] / Ndec1 - meanD[c1] * meanD[c2];
+      covD[c2 * ND + c1] = covD[c1 * ND + c2];
+    }
+  }
+
+  std::vector<double> Sigma(ND * ND, 0.0);
+  for (int i = 0; i < ND * ND; ++i) Sigma[i] = 0.70 * covU[i] + 0.30 * covD[i];
+
+  // 4. Extract ND x ND submatrix of Downstream Consumer Metric M_cons
+  std::vector<double> Mcons32(OC * OC, 0.0);
+  accumulateConsumerGram32(tza, "enc0.spat_conv", 0.50, Mcons32);
+  accumulateConsumerGram32(tza, "dec0.spat_conv", 0.35, Mcons32);
+  accumulateConsumerGram32(tza, "dec1.expd_conv", 0.10, Mcons32);
+  accumulateConsumerGram32(tza, "dec1.fe_conv",   0.05, Mcons32);
+  std::vector<double> Mcons(ND * ND, 0.0);
+  for (int c1 = 0; c1 < ND; ++c1)
+    for (int c2 = 0; c2 < ND; ++c2) {
+      int o1 = dropIdx[c1], o2 = dropIdx[c2];
+      Mcons[c1 * ND + c2] = Mcons32[o1 * OC + o2] * std::sqrt(chBoost32[o1] * chBoost32[o2]);
+    }
+
+  // 5. Generalized SVD on dropped subspace: S = Sigma^{1/2} * Mcons * Sigma^{1/2}
+  std::vector<double> sigVals, sigVecs;
+  jacobiEigenSymmetric(Sigma, ND, sigVals, sigVecs);
+  std::vector<double> sigHalf(ND * ND, 0.0), sigInvHalf(ND * ND, 0.0);
+  for (int r = 0; r < ND; ++r) {
+    for (int c = 0; c < ND; ++c) {
+      double s1 = 0.0, s2 = 0.0;
+      for (int k = 0; k < ND; ++k) {
+        double lam = std::max(sigVals[k], 1e-3);
+        double u_rk = sigVecs[r * ND + k], u_ck = sigVecs[c * ND + k];
+        s1 += u_rk * std::sqrt(lam) * u_ck;
+        s2 += u_rk * (1.0 / std::sqrt(lam)) * u_ck;
+      }
+      sigHalf[r * ND + c] = s1;
+      sigInvHalf[r * ND + c] = s2;
+    }
+  }
+
+  std::vector<double> tmpSM(ND * ND, 0.0), Smat(ND * ND, 0.0);
+  for (int i = 0; i < ND; ++i)
+    for (int j = 0; j < ND; ++j)
+      for (int k = 0; k < ND; ++k)
+        tmpSM[i * ND + j] += sigHalf[i * ND + k] * Mcons[k * ND + j];
+  for (int i = 0; i < ND; ++i)
+    for (int j = 0; j < ND; ++j)
+      for (int k = 0; k < ND; ++k)
+        Smat[i * ND + j] += tmpSM[i * ND + k] * sigHalf[k * ND + j];
+
+  std::vector<double> sVals, sVecs;
+  jacobiEigenSymmetric(Smat, ND, sVals, sVecs);
+  double totS = 0.0, keptS = 0.0;
+  for (int i = 0; i < ND; ++i) {
+    double v = std::max(0.0, sVals[i]);
+    totS += v;
+    if (i < Krrr) keptS += v;
+  }
+  std::cout << "  Distilled embed.conv_b Hybrid (" << Kexact << " exact sparse + " << Krrr
+            << " RRR residual from " << ND << " dropped ch; recovered "
+            << std::fixed << std::setprecision(1) << (totS > 0.0 ? 100.0 * keptS / totS : 100.0)
+            << "% of dropped energy)\n";
+
+  // Build full [K x 32] projection matrix:
+  //   Rows 0..Kexact-1 : exact unit vectors e_{exactKeep[j]} (alpha=1, beta=0 -> 100% bit-exact Teacher!)
+  //   Rows Kexact..K-1 : RRR eigenvectors on dropped channels
+  DistilledEmbedB res;
+  res.P.assign(static_cast<size_t>(K) * OC, 0.0);
+  res.alpha.assign(K, 1.0);
+  res.betaSkip.assign(K, 0.0);
+  res.betaDec1.assign(K, 0.0);
+  res.wHalf.resize(static_cast<size_t>(K) * MC);
+  res.bFloat.resize(K);
+
+  for (int j = 0; j < Kexact; ++j) {
+    int oc = exactKeep[j];
+    res.P[j * OC + oc] = 1.0;
+    if (MC == MCt) {
+      std::memcpy(&res.wHalf[j * MC], &wB.asHalfBits()[oc * MC], MC * sizeof(uint16_t));
+      res.bFloat[j] = bB.asFloat()[oc];
+    }
+  }
+  if (MC < MCt && Kexact > 0) {
+    // Re-fit Kexact sparse channels on the pruned MC=32 conv_a activations to recover dropped conv_a channels!
+    std::vector<double> Be(Dp * Kexact, 0.0);
+    const int nTh = std::max(1, std::min(feIn.B, static_cast<int>(std::thread::hardware_concurrency())));
+    std::vector<std::vector<double>> tBe(nTh, std::vector<double>(Dp * Kexact, 0.0));
+    parallelFor(nTh, [&](int t) {
+      size_t p0 = (Npix * t) / nTh, p1 = (Npix * (t + 1)) / nTh;
+      std::vector<double> x(Dp), y(Kexact);
+      for (size_t p = p0; p < p1; ++p) {
+        const float* m = &midAll[p * MC];
+        const float* u = &uExactAll[p * Kexact];
+        for (int i = 0; i < MC; ++i) x[i] = m[i];
+        x[MC] = 1.0;
+        for (int je = 0; je < Kexact; ++je) y[je] = u[je];
+        for (int i = 0; i < Dp; ++i) {
+          if (x[i] == 0.0) continue;
+          axpyF64_AVX2(&tBe[t][i * Kexact], y.data(), x[i], Kexact);
+        }
+      }
+    });
+    for (int t = 0; t < nTh; ++t) axpyF64_AVX2(Be.data(), tBe[t].data(), 1.0, Dp * Kexact);
+    std::vector<double> AmFit = Am;
+    for (int i = 0; i < MC; ++i) AmFit[i * Dp + i] += ridgeLambda * std::max(meanDiag, 1.0);
+    AmFit[MC * Dp + MC] += 1e-6;
+    solveCholeskySPD(AmFit, Be, Dp, Kexact);
+    for (int je = 0; je < Kexact; ++je) {
+      double biasCorr = 0.0;
+      for (int i = 0; i < MC; ++i) {
+        double wi = Be[i * Kexact + je];
+        uint16_t hBits = floatToHalf(static_cast<float>(wi));
+        res.wHalf[je * MC + i] = hBits;
+        double wf = halfToFloat(hBits);
+        biasCorr += (Am[MC * Dp + i] * invNAm) * (wf - wi);
+      }
+      res.bFloat[je] = static_cast<float>(Be[MC * Kexact + je] - biasCorr);
+    }
+  }
+
+  std::vector<double> Pdrop(static_cast<size_t>(Krrr) * ND, 0.0);
+  for (int jr = 0; jr < Krrr; ++jr) {
+    int j = Kexact + jr;
+    for (int c = 0; c < ND; ++c) {
+      double sum = 0.0;
+      for (int r = 0; r < ND; ++r) sum += sVecs[r * ND + jr] * sigInvHalf[r * ND + c];
+      Pdrop[jr * ND + c] = sum;
+      res.P[j * OC + dropIdx[c]] = sum;
+    }
+  }
+
+  const size_t strideSample = std::max<size_t>(1, Npix / 65536);
+  const size_t strideDec1   = std::max<size_t>(1, Ndec1Pix / 16384);
+  for (int jr = 0; jr < Krrr; ++jr) {
+    int j = Kexact + jr;
+    double m1 = 0.0; size_t cnt = 0;
+    for (size_t p = 0; p < Npix; p += strideSample) {
+      const float* u = &uDropAll[p * ND];
+      double r = 0.0;
+      for (int c = 0; c < ND; ++c) r += Pdrop[jr * ND + c] * u[c];
+      m1 += r; cnt++;
+    }
+    m1 /= std::max<size_t>(cnt, 1);
+    double m3 = 0.0;
+    for (size_t p = 0; p < Npix; p += strideSample) {
+      const float* u = &uDropAll[p * ND];
+      double r = 0.0;
+      for (int c = 0; c < ND; ++c) r += Pdrop[jr * ND + c] * u[c];
+      double d = r - m1;
+      m3 += d * d * d;
+    }
+    if (m3 < 0.0) {
+      for (int c = 0; c < ND; ++c) {
+        Pdrop[jr * ND + c] = -Pdrop[jr * ND + c];
+        res.P[j * OC + dropIdx[c]] = Pdrop[jr * ND + c];
+      }
+    }
+
+    std::vector<float> sampSkip, sampDec1;
+    sampSkip.reserve(70000);
+    sampDec1.reserve(70000);
+    for (size_t p = 0; p < Npix; p += strideSample) {
+      const float* u = &uDropAll[p * ND];
+      double r = 0.0;
+      for (int c = 0; c < ND; ++c) r += Pdrop[jr * ND + c] * u[c];
+      sampSkip.push_back(static_cast<float>(r));
+    }
+    for (size_t q = 0; q < Ndec1Pix; q += strideDec1) {
+      const uint8_t* dp = &tDec1OutU.data[q * 128];
+      for (int sub = 0; sub < 4; ++sub) {
+        double r = 0.0;
+        for (int c = 0; c < ND; ++c) r += Pdrop[jr * ND + c] * dp[dropIdx[c] * 4 + sub];
+        sampDec1.push_back(static_cast<float>(r));
+      }
+    }
+    std::sort(sampSkip.begin(), sampSkip.end());
+    std::sort(sampDec1.begin(), sampDec1.end());
+    double qLoS = sampSkip[static_cast<size_t>(sampSkip.size() * 0.008)];
+    double qHiS = sampSkip[static_cast<size_t>(sampSkip.size() * 0.994)];
+    double qLoD = sampDec1[static_cast<size_t>(sampDec1.size() * 0.008)];
+    double qHiD = sampDec1[static_cast<size_t>(sampDec1.size() * 0.994)];
+    double spanS = std::max(qHiS - qLoS, 1e-4);
+    double spanD = std::max(qHiD - qLoD, 1e-4);
+    double alpha = std::min({ 236.0 / (spanS + spanD), 148.0 / spanS, 148.0 / spanD });
+    res.alpha[j]    = alpha;
+    res.betaSkip[j] = 2.0 - alpha * qLoS;
+    res.betaDec1[j] = 2.0 - alpha * qLoD;
+  }
+
+  // Fit only the Krrr residual channels [Krrr x 64 FP16 + Krrr F32] from midAll[64]
+  if (Krrr > 0) {
+    std::vector<double> Bt(Dp * Krrr, 0.0);
+    const int nTh = std::max(1, std::min(feIn.B, static_cast<int>(std::thread::hardware_concurrency())));
+    std::vector<std::vector<double>> tB(nTh, std::vector<double>(Dp * Krrr, 0.0));
+    parallelFor(nTh, [&](int t) {
+      size_t p0 = (Npix * t) / nTh, p1 = (Npix * (t + 1)) / nTh;
+      std::vector<double> x(Dp), y(Krrr);
+      for (size_t p = p0; p < p1; ++p) {
+        const float* m = &midAll[p * MC];
+        const float* u = &uDropAll[p * ND];
+        for (int i = 0; i < MC; ++i) x[i] = m[i];
+        x[MC] = 1.0;
+        for (int jr = 0; jr < Krrr; ++jr) {
+          int j = Kexact + jr;
+          double r = 0.0;
+          for (int c = 0; c < ND; ++c) r += Pdrop[jr * ND + c] * u[c];
+          y[jr] = std::clamp(res.alpha[j] * r + res.betaSkip[j], 1.0, 152.0);
+        }
+        for (int i = 0; i < Dp; ++i) {
+          if (x[i] == 0.0) continue;
+          axpyF64_AVX2(&tB[t][i * Krrr], y.data(), x[i], Krrr);
+        }
+      }
+    });
+    for (int t = 0; t < nTh; ++t) axpyF64_AVX2(Bt.data(), tB[t].data(), 1.0, Dp * Krrr);
+
+    std::vector<double> AmFit = Am;
+    for (int i = 0; i < MC; ++i) AmFit[i * Dp + i] += ridgeLambda * std::max(meanDiag, 1.0);
+    AmFit[MC * Dp + MC] += 1e-6;
+    solveCholeskySPD(AmFit, Bt, Dp, Krrr);
+
+    for (int jr = 0; jr < Krrr; ++jr) {
+      int j = Kexact + jr;
+      double biasCorr = 0.0;
+      for (int i = 0; i < MC; ++i) {
+        double wi = Bt[i * Krrr + jr];
+        uint16_t hBits = floatToHalf(static_cast<float>(wi));
+        res.wHalf[j * MC + i] = hBits;
+        double wf = halfToFloat(hBits);
+        biasCorr += (Am[MC * Dp + i] * invNAm) * (wf - wi);
+      }
+      res.bFloat[j] = static_cast<float>(Bt[MC * Krrr + jr] - biasCorr);
+    }
+  }
+  return res;
+}
+
+// Projects a 128-channel unshuffled Teacher F32 activation tensor [B, H, W, 128] into the 64-channel
+// distilled RRR basis [B, H, W, 4*K] so dec1.spat_conv / dec1.proj_conv align 1:1 with sSkip0 in dec_add0!
+BatchF32 projectTeacherUnshuffled128(const BatchF32& tIn, const DistilledEmbedB& emb, int K) {
+  BatchF32 out{ tIn.B, tIn.H, tIn.W, K * 4,
+                std::vector<float>(static_cast<size_t>(tIn.B) * tIn.H * tIn.W * K * 4) };
+  const size_t N = static_cast<size_t>(tIn.B) * tIn.H * tIn.W;
+  parallelFor(static_cast<int>(N), [&](int idx) {
+    const float* sp = &tIn.data[static_cast<size_t>(idx) * 128];
+    float* dp = &out.data[static_cast<size_t>(idx) * (K * 4)];
+    for (int sub = 0; sub < 4; ++sub) {
+      double u[32];
+      for (int c = 0; c < 32; ++c) u[c] = std::clamp(static_cast<double>(sp[c * 4 + sub]), 0.0, 255.0);
+      for (int j = 0; j < K; ++j) {
+        double r = 0.0;
+        for (int c = 0; c < 32; ++c) r += emb.P[j * 32 + c] * u[c];
+        dp[j * 4 + sub] = static_cast<float>(std::clamp(emb.alpha[j] * r + emb.betaDec1[j], 0.0, 255.0));
       }
     }
   });
@@ -1029,8 +1571,14 @@ ConvLayer distillConvLayerAVX2(const BatchU8& srcStudent,
       std::vector<double> x(Dp, 0.0);
       std::vector<double> y(newOC, 0.0);
       for (int b = b0; b < b1; ++b) {
-        for (int h = 0; h < H; ++h) {
-          for (int w = 0; w < W; ++w) {
+        // For 3x3 convs on small synthetic patches, skip the 1-pixel artificial patch boundary so zero-padding
+        // artifacts (12%-44% of small patch pixels, vs 0.3% on real 1080p images) never bias 3x3 weights!
+        const int hStart = (K > 1 && H > 4) ? 1 : 0;
+        const int hEnd   = (K > 1 && H > 4) ? (H - 1) : H;
+        const int wStart = (K > 1 && W > 4) ? 1 : 0;
+        const int wEnd   = (K > 1 && W > 4) ? (W - 1) : W;
+        for (int h = hStart; h < hEnd; ++h) {
+          for (int w = wStart; w < wEnd; ++w) {
             if (K == 1) {
               const uint8_t* sp = srcStudent.pix(b, h, w);
               for (int ic = 0; ic < IC; ++ic) x[ic] = static_cast<double>(sp[ic]);
@@ -1119,6 +1667,11 @@ ConvLayer distillConvLayerAVX2(const BatchU8& srcStudent,
               if (albJump > 0.08 || nrmJump > 0.08 || c0[14] > 0.03f) {
                 pixW = 3.5;
               }
+              if (c0[13] < 0.5f) {
+                // Disoccluded pixel (moving object uncovering background): strongly enforce Teacher's
+                // histGate/histWgt -> 0.0 rejection so stale object history NEVER ghosts onto the uncovered surface!
+                pixW = std::max(pixW, 5.0);
+              }
             }
 
             // Symmetric upper-triangle Gram update (2x fewer FMAs!) + full RHS update via AVX2
@@ -1149,11 +1702,17 @@ ConvLayer distillConvLayerAVX2(const BatchU8& srcStudent,
     for (int j = i + 1; j < Dp; ++j)
       A[static_cast<size_t>(j) * Dp + i] = A[static_cast<size_t>(i) * Dp + j];
 
-  // Adaptive ridge regularization scaled to mean diagonal energy (bias term unregularized)
-  double meanDiag = 0.0;
-  for (int i = 0; i < D; ++i) meanDiag += A[static_cast<size_t>(i) * Dp + i];
-  meanDiag /= std::max(D, 1);
-  double reg = ridgeLambda * std::max(meanDiag, 1.0);
+  // Adaptive ridge regularization scaled to mean CENTERED variance (subtracting DC mean A[D,i]^2 / A[D,D]
+  // so shifted non-zero-mean activations are NEVER 100x over-regularized!)
+  double invNReg = 1.0 / std::max(A[static_cast<size_t>(D) * Dp + D], 1.0);
+  double meanCenteredDiag = 0.0;
+  for (int i = 0; i < D; ++i) {
+    double sumXi = A[static_cast<size_t>(D) * Dp + i];
+    double cDiag = std::max(0.0, A[static_cast<size_t>(i) * Dp + i] - sumXi * sumXi * invNReg);
+    meanCenteredDiag += cDiag;
+  }
+  meanCenteredDiag /= std::max(D, 1);
+  double reg = ridgeLambda * std::max(meanCenteredDiag, 1.0);
   for (int i = 0; i < D; ++i) A[static_cast<size_t>(i) * Dp + i] += reg;
   A[static_cast<size_t>(D) * Dp + D] += 1e-6;
 
@@ -1210,13 +1769,16 @@ ConvLayer distillConvLayerAVX2(const BatchU8& srcStudent,
     out.bias[no] = static_cast<float>(Bmat[static_cast<size_t>(D) * newOC + no] - biasCorr);
   }
 
-  // Measure exact post-quantization relative RMSE on the actual quantized Student layer
+  // Measure exact post-quantization relative RMSE on interior pixels (excluding 1px artificial patch border for 3x3)
   BatchF32 stuOut;
   runConvForward(srcStudent, out, resStudent, nullptr, &stuOut);
-  // Fix relRMSE display for centered fe_conv so it measures post-quant error vs centered target
   double err2 = 0.0, ref2 = 0.0;
-  const size_t Npix = static_cast<size_t>(B) * H * W;
-  for (size_t i = 0; i < Npix; ++i) {
+  const int eh0 = (K > 1 && H > 4) ? 1 : 0, eh1 = (K > 1 && H > 4) ? (H - 1) : H;
+  const int ew0 = (K > 1 && W > 4) ? 1 : 0, ew1 = (K > 1 && W > 4) ? (W - 1) : W;
+  for (int b = 0; b < B; ++b) {
+  for (int h = eh0; h < eh1; ++h) {
+  for (int w = ew0; w < ew1; ++w) {
+    size_t i = (static_cast<size_t>(b) * H + h) * W + w;
     const float* tp = &targetTeacher.data[i * targetTeacher.C];
     const float* sp = &stuOut.data[i * newOC];
     if (!hasReluClamp && (newOC == 40 || newOC == 56 || newOC == 120)) {
@@ -1262,6 +1824,8 @@ ConvLayer distillConvLayerAVX2(const BatchU8& srcStudent,
       }
     }
   }
+  }
+  }
   double relRmse = (ref2 > 1e-12) ? std::sqrt(err2 / ref2) : 0.0;
   std::cout << "  Distilled " << std::setw(16) << std::left << label
             << " [" << std::setw(3) << IC << "->" << std::setw(3) << newOC
@@ -1274,32 +1838,63 @@ ConvLayer distillConvLayerAVX2(const BatchU8& srcStudent,
 
 int main(int argc, char** argv) {
   std::string inPath  = "third_party/oidn/weights/rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza";
-  std::string outPath = "third_party/oidn/weights/rtvtdu_lite_a_i8.tza";
+  std::string outPath = "";
+  std::string preset  = "lite-a";
   int numPatches = 96;
   int patchSize  = 64;
   double ridgeLambda = 0.003;
+  int targetMca  = 64;
   int targetMcb  = 16;
   int targetEc0  = 64;
+  int targetEc1  = 96;
+  int targetEc2  = 128;
   int targetDc0  = 64;
   int targetD0m  = 128;
+  int kExactOpt  = -1;
+  bool distillMcb = true;
+  bool distillAll = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
-    if (a == "--in" && i + 1 < argc) inPath = argv[++i];
+    if (a == "--preset" && i + 1 < argc) {
+      preset = argv[++i];
+      if (preset == "lite-b" || preset == "lite_b") {
+        targetMca = 32; targetMcb = 16;
+        targetEc0 = 48; targetEc1 = 64; targetEc2 = 96;
+        targetDc0 = 64; targetD0m = 128;
+      } else {
+        targetMca = 64; targetMcb = 16;
+        targetEc0 = 64; targetEc1 = 96; targetEc2 = 128;
+        targetDc0 = 64; targetD0m = 128;
+      }
+    }
+    else if (a == "--in" && i + 1 < argc) inPath = argv[++i];
     else if (a == "--out" && i + 1 < argc) outPath = argv[++i];
     else if (a == "--patches" && i + 1 < argc) numPatches = std::stoi(argv[++i]);
     else if (a == "--size" && i + 1 < argc) patchSize = std::stoi(argv[++i]);
     else if (a == "--lambda" && i + 1 < argc) ridgeLambda = std::stod(argv[++i]);
+    else if (a == "--mca" && i + 1 < argc) targetMca = std::stoi(argv[++i]);
     else if (a == "--mcb" && i + 1 < argc) targetMcb = std::stoi(argv[++i]);
     else if (a == "--ec0" && i + 1 < argc) targetEc0 = std::stoi(argv[++i]);
+    else if (a == "--ec1" && i + 1 < argc) targetEc1 = std::stoi(argv[++i]);
+    else if (a == "--ec2" && i + 1 < argc) targetEc2 = std::stoi(argv[++i]);
     else if (a == "--dc0" && i + 1 < argc) targetDc0 = std::stoi(argv[++i]);
     else if (a == "--d0m" && i + 1 < argc) targetD0m = std::stoi(argv[++i]);
+    else if (a == "--k-exact" && i + 1 < argc) kExactOpt = std::stoi(argv[++i]);
+    else if (a == "--slice-mcb") distillMcb = false;
+    else if (a == "--distill-all") distillAll = true;
     else if (a == "--help") {
-      std::cout << "Usage: distill_lite_tza [--in teacher.tza] [--out student.tza] "
-                   "[--patches 24] [--size 64] [--lambda 0.005]\n";
+      std::cout << "Usage: distill_lite_tza [--preset lite-a|lite-b] [--in teacher.tza] [--out student.tza] "
+                   "[--patches 96] [--size 64] [--lambda 0.003]\n";
       return 0;
     }
   }
+  if (outPath.empty()) {
+    outPath = (preset == "lite-b" || preset == "lite_b")
+        ? "third_party/oidn/weights/rtvtdu_lite_b_i8.tza"
+        : "third_party/oidn/weights/rtvtdu_lite_a_i8.tza";
+  }
+  const bool isLiteB = (targetMca < 64 || targetEc1 < 96 || targetEc2 < 128);
 
   auto tStart = std::chrono::steady_clock::now();
   std::cout << "Loading teacher: " << inPath << "\n";
@@ -1355,8 +1950,13 @@ int main(int argc, char** argv) {
   const ConvLayer lDec0Fe   = loadConvLayer(tza, "dec0.fe_conv");
 
   BatchU8  tSkip0, tEnc0SpatU, tEnc0ExpdU, tEnc0ProjU;
-  BatchF32 tEnc0SpatF, tEnc0ExpdF, tEnc0ProjF, tEnc1SpatF;
-  BatchF32 tEnc4bFeF, tDec3OutF, tDec3FeF;
+  BatchU8  tEnc1ExpdU, tEnc1ProjU, tEnc2ExpdU, tEnc2ProjU, tEnc4bU;
+  BatchU8  tDec3SpatU, tDec3ExpdU, tDec3OutU;
+  BatchF32 tEnc0SpatF, tEnc0ExpdF, tEnc0ProjF;
+  BatchF32 tEnc1SpatF, tEnc1ExpdF, tEnc1ProjF;
+  BatchF32 tEnc2SpatF, tEnc2ExpdF, tEnc2ProjF;
+  BatchF32 tEnc3SpatF, tEnc4bF;
+  BatchF32 tEnc4bFeF, tDec3SpatF, tDec3ExpdF, tDec3OutF, tDec3FeF;
   BatchU8  tDec2SpatU, tDec2ExpdU, tDec2OutU;
   BatchF32 tDec2SpatF, tDec2ExpdF, tDec2OutF, tDec2FeF;
   BatchU8  tDec1SpatU, tDec1ExpdU, tDec1OutU;
@@ -1376,33 +1976,32 @@ int main(int argc, char** argv) {
     runConvForward(tEnc0ExpdU, lEnc0Proj, &tEnc0SpatU, &tEnc0ProjU, finalStep ? &tEnc0ProjF : nullptr);
     BatchU8 tSkip1 = runMaxPool2x2(tEnc0ProjU);
 
-    BatchU8 tEnc1SpatU, tEnc1ExpdU, tEnc1ProjU;
+    BatchU8 tEnc1SpatU;
     runConvForward(tSkip1,     lEnc1Spat, nullptr,     &tEnc1SpatU, finalStep ? &tEnc1SpatF : nullptr);
-    runConvForward(tEnc1SpatU, lEnc1Expd, nullptr,     &tEnc1ExpdU, nullptr);
-    runConvForward(tEnc1ExpdU, lEnc1Proj, &tEnc1SpatU, &tEnc1ProjU, nullptr);
+    runConvForward(tEnc1SpatU, lEnc1Expd, nullptr,     &tEnc1ExpdU, finalStep ? &tEnc1ExpdF : nullptr);
+    runConvForward(tEnc1ExpdU, lEnc1Proj, &tEnc1SpatU, &tEnc1ProjU, finalStep ? &tEnc1ProjF : nullptr);
     BatchU8 tSkip2 = runMaxPool2x2(tEnc1ProjU);
 
-    BatchU8 tEnc2SpatU, tEnc2ExpdU, tEnc2ProjU;
-    runConvForward(tSkip2,     lEnc2Spat, nullptr,     &tEnc2SpatU, nullptr);
-    runConvForward(tEnc2SpatU, lEnc2Expd, nullptr,     &tEnc2ExpdU, nullptr);
-    runConvForward(tEnc2ExpdU, lEnc2Proj, &tEnc2SpatU, &tEnc2ProjU, nullptr);
+    BatchU8 tEnc2SpatU;
+    runConvForward(tSkip2,     lEnc2Spat, nullptr,     &tEnc2SpatU, finalStep ? &tEnc2SpatF : nullptr);
+    runConvForward(tEnc2SpatU, lEnc2Expd, nullptr,     &tEnc2ExpdU, finalStep ? &tEnc2ExpdF : nullptr);
+    runConvForward(tEnc2ExpdU, lEnc2Proj, &tEnc2SpatU, &tEnc2ProjU, finalStep ? &tEnc2ProjF : nullptr);
     BatchU8 tSkip3 = runMaxPool2x2(tEnc2ProjU);
 
     BatchU8 tEnc3SpatU, tEnc3ExpdU, tEnc3ProjU;
-    runConvForward(tSkip3,     lEnc3Spat, nullptr,     &tEnc3SpatU, nullptr);
+    runConvForward(tSkip3,     lEnc3Spat, nullptr,     &tEnc3SpatU, finalStep ? &tEnc3SpatF : nullptr);
     runConvForward(tEnc3SpatU, lEnc3Expd, nullptr,     &tEnc3ExpdU, nullptr);
     runConvForward(tEnc3ExpdU, lEnc3Proj, &tEnc3SpatU, &tEnc3ProjU, nullptr);
     BatchU8 tEnc3Pool = runMaxPool2x2(tEnc3ProjU);
 
-    BatchU8 tEnc4aU, tEnc4bU;
+    BatchU8 tEnc4aU;
     runConvForward(tEnc3Pool, lEnc4a, nullptr, &tEnc4aU, nullptr);
-    runConvForward(tEnc4aU,   lEnc4b, nullptr, &tEnc4bU, nullptr);
+    runConvForward(tEnc4aU,   lEnc4b, nullptr, &tEnc4bU, finalStep ? &tEnc4bF : nullptr);
     if (finalStep) runConvForward(tEnc4bU, lEnc4bFe, nullptr, nullptr, &tEnc4bFeF);
 
     BatchU8 tDec3In = runUpsampleAdd(tEnc4bU, tSkip3);
-    BatchU8 tDec3SpatU, tDec3ExpdU, tDec3OutU;
-    runConvForward(tDec3In,    lDec3Spat, nullptr,     &tDec3SpatU, nullptr);
-    runConvForward(tDec3SpatU, lDec3Expd, nullptr,     &tDec3ExpdU, nullptr);
+    runConvForward(tDec3In,    lDec3Spat, nullptr,     &tDec3SpatU, finalStep ? &tDec3SpatF : nullptr);
+    runConvForward(tDec3SpatU, lDec3Expd, nullptr,     &tDec3ExpdU, finalStep ? &tDec3ExpdF : nullptr);
     runConvForward(tDec3ExpdU, lDec3Proj, &tDec3SpatU, &tDec3OutU,  finalStep ? &tDec3OutF : nullptr);
     if (finalStep) runConvForward(tDec3OutU, lDec3Fe, nullptr, nullptr, &tDec3FeF);
 
@@ -1486,7 +2085,8 @@ int main(int argc, char** argv) {
   // -------------------------------------------------------------------------
   // 2. Activation-Weighted Taylor Channel Selection
   // -------------------------------------------------------------------------
-  std::cout << "Selecting Lite-A coupled channels (activation-weighted Taylor importance):\n";
+  std::cout << "Selecting " << (isLiteB ? "Lite-B" : "Lite-A")
+            << " coupled channels (activation-weighted Taylor importance):\n";
 
   // Score embed.conv_b (mcb: 32 -> 16) using Variance (DC-invariant!) + Temporal Jacobian sensitivity
   // against actual skip0 consumers (enc0.spat_conv + dec0.spat_conv), so sparse moving-highlight /
@@ -1514,6 +2114,7 @@ int main(int argc, char** argv) {
   const auto& embWA = tza.get("embed.conv_a.weight");
   const auto& embWB = tza.get("embed.conv_b.weight");
   std::vector<double> mcbScore(32, 0.0);
+  std::vector<double> chBoost32(32, 1.0);
   for (int c = 0; c < 32; ++c) {
     double J[26]{};
     for (int ic = 0; ic < 26; ++ic)
@@ -1526,10 +2127,11 @@ int main(int argc, char** argv) {
       diffE += d * d;
     }
     for (int k = 3; k < 9; ++k)  albE += J[k] * J[k];
-    for (int k = 9; k < 12; ++k) nrmE += J[k] * J[k]; // 90-deg concave normal corner sensitivity (OC=11, 4!)
+    for (int k = 9; k < 12; ++k) nrmE += J[k] * J[k];
     for (int k = 0; k < 4; ++k)  hidE += J[22 + k] * J[22 + k];
     double disE = J[13] * J[13] * 36.0;
     double featBoost = 1.0 + 0.008 * std::sqrt(diffE + hidE + disE) + 0.0012 * std::sqrt(albE + nrmE * 64.0);
+    chBoost32[c] = featBoost;
 
     double s = 0.0;
     for (int g = 0; g < 4; ++g)
@@ -1558,10 +2160,83 @@ int main(int argc, char** argv) {
     return sc;
   };
 
+  // Score embed.conv_a (mca: 64 -> targetMca) if pruning conv_a (Lite-B)
+  std::vector<int> mcaKeep = identityRange(64);
+  if (targetMca < 64) {
+    const auto& embBA = tza.get("embed.conv_a.bias");
+    const int IC = embWA.dims[1];
+    std::vector<float> wfA(64 * IC), bfA(64);
+    for (int i = 0; i < 64 * IC; ++i) wfA[i] = halfToFloat(embWA.asHalfBits()[i]);
+    std::memcpy(bfA.data(), embBA.asFloat(), 64 * sizeof(float));
+    std::vector<double> mcaAct2(64, 0.0);
+    const size_t Npix = static_cast<size_t>(synIn.B) * synIn.H * synIn.W;
+    const size_t stride = std::max<size_t>(1, Npix / 32768);
+    size_t cnt = 0;
+    for (size_t p = 0; p < Npix; p += stride) {
+      const float* x = &synIn.data[p * IC];
+      for (int m = 0; m < 64; ++m) {
+        float acc = bfA[m];
+        const float* wr = &wfA[m * IC];
+        for (int ic = 0; ic < IC; ++ic) acc += x[ic] * wr[ic];
+        float v = std::max(acc, 0.0f);
+        mcaAct2[m] += double(v) * v;
+      }
+      cnt++;
+    }
+    std::vector<double> mcaScore(64, 0.0);
+    for (int m = 0; m < 64; ++m) {
+      double wE = 0.0;
+      for (int c = 0; c < 32; ++c) {
+        double wv = halfToFloat(embWB.asHalfBits()[c * 64 + m]);
+        wE += wv * wv * chBoost32[c];
+      }
+      mcaScore[m] = std::sqrt((mcaAct2[m] / std::max<size_t>(cnt, 1)) * wE);
+    }
+    mcaKeep = selectTopK(mcaScore, targetMca, "mca");
+  }
+
   auto mcbKeep = selectTopK(mcbScore, targetMcb, "mcb");
   auto mcKeep  = expandUnshuffle(mcbKeep);
   auto ec0Keep = selectTopK(ec0Score, targetEc0, "ec0");
   auto e0mKeep = selectTopK(scoreSingle(tEnc0ExpdU, "enc0.proj_conv"), targetEc0 * 2, "enc0_mid");
+
+  std::vector<int> ec1Keep = identityRange(96);
+  std::vector<int> e1mKeep = identityRange(192);
+  std::vector<int> d3mKeep = identityRange(192);
+  if (targetEc1 < 96) {
+    auto actEnc1O = computeActivationRMS2(tEnc1ProjU);
+    auto actDec3O = computeActivationRMS2(tDec3OutU);
+    std::vector<double> ec1Cons(96, 0.0);
+    addConsumerWeightEnergy(tza, "enc1.expd_conv", ec1Cons);
+    addConsumerWeightEnergy(tza, "enc2.spat_conv", ec1Cons);
+    addConsumerWeightEnergy(tza, "dec3.expd_conv", ec1Cons);
+    addConsumerWeightEnergy(tza, "dec3.fe_conv",   ec1Cons);
+    addConsumerWeightEnergy(tza, "dec2.spat_conv", ec1Cons);
+    std::vector<double> ec1Score(96, 0.0);
+    for (int c = 0; c < 96; ++c)
+      ec1Score[c] = std::sqrt((actEnc1O[c] + actDec3O[c]) * ec1Cons[c]);
+    ec1Keep = selectTopK(ec1Score, targetEc1, "ec1");
+    e1mKeep = selectTopK(scoreSingle(tEnc1ExpdU, "enc1.proj_conv"), targetEc1 * 2, "enc1_mid");
+    d3mKeep = selectTopK(scoreSingle(tDec3ExpdU, "dec3.proj_conv"), targetEc1 * 2, "dec3_mid");
+  }
+
+  std::vector<int> ec2Keep = identityRange(128);
+  std::vector<int> e2mKeep = identityRange(256);
+  if (targetEc2 < 128) {
+    auto actEnc2O = computeActivationRMS2(tEnc2ProjU);
+    auto actEnc4b = computeActivationRMS2(tEnc4bU);
+    std::vector<double> ec2Cons(128, 0.0);
+    addConsumerWeightEnergy(tza, "enc2.expd_conv", ec2Cons);
+    addConsumerWeightEnergy(tza, "enc3.spat_conv", ec2Cons);
+    addConsumerWeightEnergy(tza, "enc4b.fe_conv",  ec2Cons);
+    addConsumerWeightEnergy(tza, "dec3.spat_conv", ec2Cons);
+    std::vector<double> ec2Score(128, 0.0);
+    for (int c = 0; c < 128; ++c)
+      ec2Score[c] = std::sqrt((actEnc2O[c] + actEnc4b[c]) * ec2Cons[c]);
+    ec2Keep = selectTopK(ec2Score, targetEc2, "ec2");
+    e2mKeep = selectTopK(scoreSingle(tEnc2ExpdU, "enc2.proj_conv"), targetEc2 * 2, "enc2_mid");
+  }
+
   auto d2mKeep = selectTopK(scoreSingle(tDec2ExpdU, "dec2.proj_conv"), targetEc0 * 2, "dec2_mid");
   auto d1mKeep = selectTopK(scoreSingle(tDec1ExpdU, "dec1.proj_conv"), targetMcb * 8, "dec1_mid");
   auto dc0Keep = selectTopK(scoreSingle(tDec0SpatU, "dec0.expd_conv"), targetDc0,     "dc0");
@@ -1584,25 +2259,56 @@ int main(int argc, char** argv) {
 
   copyIfHas("accum_scale");
   copyIfHas("disocclusion_threshold");
-  out.push_back(tza.get("embed.conv_a.weight"));
-  out.push_back(tza.get("embed.conv_a.bias"));
 
-  // embed.conv_b (32 -> targetMcb)
+  // embed.conv_a (26 -> targetMca)
+  std::vector<uint16_t> wAHalfStu;
+  std::vector<float> bAFloatStu;
   {
+    const auto& wA = tza.get("embed.conv_a.weight");
+    const auto& bA = tza.get("embed.conv_a.bias");
+    const int IC = wA.dims[1];
+    wAHalfStu.resize(static_cast<size_t>(targetMca) * IC);
+    bAFloatStu.resize(targetMca);
+    for (int nm = 0; nm < targetMca; ++nm) {
+      int om = mcaKeep[nm];
+      std::memcpy(&wAHalfStu[nm * IC], &wA.asHalfBits()[om * IC], IC * sizeof(uint16_t));
+      bAFloatStu[nm] = bA.asFloat()[om];
+    }
+    if (targetMca == 64) {
+      out.push_back(wA);
+      out.push_back(bA);
+    } else {
+      out.push_back(makeF16Weight("embed.conv_a.weight", targetMca, IC, wAHalfStu));
+      out.push_back(makeF32Tensor("embed.conv_a.bias", bAFloatStu));
+    }
+  }
+
+  // embed.conv_b (targetMca -> targetMcb): Hybrid Exact-Sparse + Residual RRR Distillation
+  const bool useDistilledMcb = distillMcb && (targetMcb < 32);
+  DistilledEmbedB embDist;
+  BatchU8 sSkip0;
+  if (useDistilledMcb) {
+    int kExact = (kExactOpt >= 0) ? std::min(kExactOpt, targetMcb) : std::max(0, targetMcb - 4);
+    auto exact12 = selectTopK(mcbScore, kExact, "mcb_exact");
+    embDist = distillEmbedConvB_RRR(synIn, tDec1OutU, tza, mcaKeep, exact12, chBoost32, targetMcb, ridgeLambda);
+    out.push_back(makeF16Weight("embed.conv_b.weight", targetMcb, targetMca, embDist.wHalf));
+    out.push_back(makeF32Tensor("embed.conv_b.bias", embDist.bFloat));
+    sSkip0 = runEmbedForwardCustomAB(synIn, targetMca, wAHalfStu, bAFloatStu, targetMcb, embDist.wHalf, embDist.bFloat);
+  } else {
     const auto& w = tza.get("embed.conv_b.weight");
     const auto& b = tza.get("embed.conv_b.bias");
-    const int IC = w.dims[1];
-    std::vector<uint16_t> newW(targetMcb * IC);
+    std::vector<uint16_t> newW(static_cast<size_t>(targetMcb) * targetMca);
     std::vector<float> newB(targetMcb);
     for (int no = 0; no < targetMcb; ++no) {
       int oc = mcbKeep[no];
-      std::memcpy(&newW[no * IC], &w.asHalfBits()[oc * IC], IC * sizeof(uint16_t));
+      for (int nm = 0; nm < targetMca; ++nm)
+        newW[no * targetMca + nm] = w.asHalfBits()[oc * 64 + mcaKeep[nm]];
       newB[no] = b.asFloat()[oc];
     }
-    out.push_back(makeF16Weight("embed.conv_b.weight", targetMcb, IC, newW));
+    out.push_back(makeF16Weight("embed.conv_b.weight", targetMcb, targetMca, newW));
     out.push_back(makeF32Tensor("embed.conv_b.bias", newB));
+    sSkip0 = runEmbedForwardCustomAB(synIn, targetMca, wAHalfStu, bAFloatStu, targetMcb, newW, newB);
   }
-  BatchU8 sSkip0 = runEmbedForward(synIn, tza, mcbKeep);
 
   // enc0 (distilled sequentially on sSkip0)
   ConvLayer sEnc0Spat = distillConvLayerAVX2(sSkip0, tEnc0SpatF, ec0Keep, 3, 3, nullptr, 0.0f, true, ridgeLambda, "enc0.spat_conv");
@@ -1617,49 +2323,106 @@ int main(int argc, char** argv) {
   storeConvLayer(sEnc0Expd, "enc0.expd_conv", false, out);
   storeConvLayer(sEnc0Proj, "enc0.proj_conv", true,  out);
 
-  // enc1 (spat_conv distilled 64->96; expd/proj unchanged)
-  ConvLayer sEnc1Spat = distillConvLayerAVX2(sSkip1, tEnc1SpatF, identityRange(96), 3, 3, nullptr, 0.0f, true, ridgeLambda, "enc1.spat_conv");
+  // enc1 (ec0 -> ec1)
+  ConvLayer sEnc1Spat = distillConvLayerAVX2(sSkip1, tEnc1SpatF, ec1Keep, 3, 3, nullptr, 0.0f, true, ridgeLambda, "enc1.spat_conv");
   BatchU8 sEnc1SpatU, sEnc1ExpdU, sEnc1ProjU;
-  runConvForward(sSkip1,     sEnc1Spat,                          nullptr,     &sEnc1SpatU, nullptr);
-  runConvForward(sEnc1SpatU, loadConvLayer(tza, "enc1.expd_conv"), nullptr,   &sEnc1ExpdU, nullptr);
-  runConvForward(sEnc1ExpdU, loadConvLayer(tza, "enc1.proj_conv"), &sEnc1SpatU, &sEnc1ProjU, nullptr);
-  BatchU8 sSkip2 = runMaxPool2x2(sEnc1ProjU);
+  runConvForward(sSkip1, sEnc1Spat, nullptr, &sEnc1SpatU, nullptr);
   storeConvLayer(sEnc1Spat, "enc1.spat_conv", false, out);
-  copyConv("enc1.expd_conv");
-  copyConv("enc1.proj_conv");
+  if (distillAll || targetEc1 < 96) {
+    ConvLayer sEnc1Expd = distillConvLayerAVX2(sEnc1SpatU, tEnc1ExpdF, e1mKeep, 1, 1, nullptr, 0.0f, true, ridgeLambda, "enc1.expd_conv");
+    runConvForward(sEnc1SpatU, sEnc1Expd, nullptr, &sEnc1ExpdU, nullptr);
+    float rEnc1 = tza.getScalarFloat("enc1.proj_conv.residual_scale", 1.0f);
+    ConvLayer sEnc1Proj = distillConvLayerAVX2(sEnc1ExpdU, tEnc1ProjF, ec1Keep, 1, 1, &sEnc1SpatU, rEnc1, true, ridgeLambda, "enc1.proj_conv");
+    runConvForward(sEnc1ExpdU, sEnc1Proj, &sEnc1SpatU, &sEnc1ProjU, nullptr);
+    storeConvLayer(sEnc1Expd, "enc1.expd_conv", false, out);
+    storeConvLayer(sEnc1Proj, "enc1.proj_conv", true,  out);
+  } else {
+    runConvForward(sEnc1SpatU, lEnc1Expd, nullptr,     &sEnc1ExpdU, nullptr);
+    runConvForward(sEnc1ExpdU, lEnc1Proj, &sEnc1SpatU, &sEnc1ProjU, nullptr);
+    copyConv("enc1.expd_conv");
+    copyConv("enc1.proj_conv");
+  }
+  BatchU8 sSkip2 = runMaxPool2x2(sEnc1ProjU);
 
-  // enc2, enc3, enc4a, enc4b, dec3: propagate exact Student U8 activations and distill enc4b.fe_conv (L4),
-  // dec3.proj_conv, and dec3.fe_conv (L3) at zero GPU cost so coarse 16-64px pyramid levels never bloom!
-  copyConv("enc2.spat_conv"); copyConv("enc2.expd_conv"); copyConv("enc2.proj_conv");
-  copyConv("enc3.spat_conv"); copyConv("enc3.expd_conv"); copyConv("enc3.proj_conv");
-  copyConv("enc4a.spat_conv");
-  copyConv("enc4b.spat_conv");
-
+  // enc2 (ec1 -> ec2)
   BatchU8 sEnc2SpatU, sEnc2ExpdU, sEnc2ProjU;
-  runConvForward(sSkip2,     lEnc2Spat, nullptr,     &sEnc2SpatU, nullptr);
-  runConvForward(sEnc2SpatU, lEnc2Expd, nullptr,     &sEnc2ExpdU, nullptr);
-  runConvForward(sEnc2ExpdU, lEnc2Proj, &sEnc2SpatU, &sEnc2ProjU, nullptr);
+  if (distillAll || targetEc1 < 96 || targetEc2 < 128) {
+    ConvLayer sEnc2Spat = distillConvLayerAVX2(sSkip2, tEnc2SpatF, ec2Keep, 3, 3, nullptr, 0.0f, true, ridgeLambda, "enc2.spat_conv");
+    runConvForward(sSkip2, sEnc2Spat, nullptr, &sEnc2SpatU, nullptr);
+    storeConvLayer(sEnc2Spat, "enc2.spat_conv", false, out);
+    if (distillAll || targetEc2 < 128) {
+      ConvLayer sEnc2Expd = distillConvLayerAVX2(sEnc2SpatU, tEnc2ExpdF, e2mKeep, 1, 1, nullptr, 0.0f, true, ridgeLambda, "enc2.expd_conv");
+      runConvForward(sEnc2SpatU, sEnc2Expd, nullptr, &sEnc2ExpdU, nullptr);
+      float rEnc2 = tza.getScalarFloat("enc2.proj_conv.residual_scale", 1.0f);
+      ConvLayer sEnc2Proj = distillConvLayerAVX2(sEnc2ExpdU, tEnc2ProjF, ec2Keep, 1, 1, &sEnc2SpatU, rEnc2, true, ridgeLambda, "enc2.proj_conv");
+      runConvForward(sEnc2ExpdU, sEnc2Proj, &sEnc2SpatU, &sEnc2ProjU, nullptr);
+      storeConvLayer(sEnc2Expd, "enc2.expd_conv", false, out);
+      storeConvLayer(sEnc2Proj, "enc2.proj_conv", true,  out);
+    } else {
+      runConvForward(sEnc2SpatU, lEnc2Expd, nullptr,     &sEnc2ExpdU, nullptr);
+      runConvForward(sEnc2ExpdU, lEnc2Proj, &sEnc2SpatU, &sEnc2ProjU, nullptr);
+      copyConv("enc2.expd_conv");
+      copyConv("enc2.proj_conv");
+    }
+  } else {
+    copyConv("enc2.spat_conv"); copyConv("enc2.expd_conv"); copyConv("enc2.proj_conv");
+    runConvForward(sSkip2,     lEnc2Spat, nullptr,     &sEnc2SpatU, nullptr);
+    runConvForward(sEnc2SpatU, lEnc2Expd, nullptr,     &sEnc2ExpdU, nullptr);
+    runConvForward(sEnc2ExpdU, lEnc2Proj, &sEnc2SpatU, &sEnc2ProjU, nullptr);
+  }
   BatchU8 sSkip3 = runMaxPool2x2(sEnc2ProjU);
 
+  // enc3 (ec2 -> 128)
   BatchU8 sEnc3SpatU, sEnc3ExpdU, sEnc3ProjU;
-  runConvForward(sSkip3,     lEnc3Spat, nullptr,     &sEnc3SpatU, nullptr);
+  if (distillAll || targetEc2 < 128) {
+    ConvLayer sEnc3Spat = distillConvLayerAVX2(sSkip3, tEnc3SpatF, identityRange(128), 3, 3, nullptr, 0.0f, true, ridgeLambda, "enc3.spat_conv");
+    runConvForward(sSkip3, sEnc3Spat, nullptr, &sEnc3SpatU, nullptr);
+    storeConvLayer(sEnc3Spat, "enc3.spat_conv", false, out);
+  } else {
+    copyConv("enc3.spat_conv");
+    runConvForward(sSkip3, lEnc3Spat, nullptr, &sEnc3SpatU, nullptr);
+  }
+  copyConv("enc3.expd_conv"); copyConv("enc3.proj_conv");
   runConvForward(sEnc3SpatU, lEnc3Expd, nullptr,     &sEnc3ExpdU, nullptr);
   runConvForward(sEnc3ExpdU, lEnc3Proj, &sEnc3SpatU, &sEnc3ProjU, nullptr);
   BatchU8 sEnc3Pool = runMaxPool2x2(sEnc3ProjU);
 
+  // enc4a (128 -> 192) & enc4b (192 -> ec2, fe ec2 -> 36)
+  copyConv("enc4a.spat_conv");
   BatchU8 sEnc4aU, sEnc4bU;
   runConvForward(sEnc3Pool, lEnc4a, nullptr, &sEnc4aU, nullptr);
-  runConvForward(sEnc4aU,   lEnc4b, nullptr, &sEnc4bU, nullptr);
+  if (distillAll || targetEc2 < 128) {
+    ConvLayer sEnc4b = distillConvLayerAVX2(sEnc4aU, tEnc4bF, ec2Keep, 3, 3, nullptr, 0.0f, true, ridgeLambda, "enc4b.spat_conv");
+    runConvForward(sEnc4aU, sEnc4b, nullptr, &sEnc4bU, nullptr);
+    storeConvLayer(sEnc4b, "enc4b.spat_conv", false, out);
+  } else {
+    copyConv("enc4b.spat_conv");
+    runConvForward(sEnc4aU, lEnc4b, nullptr, &sEnc4bU, nullptr);
+  }
   ConvLayer sEnc4bFe = distillConvLayerAVX2(sEnc4bU, tEnc4bFeF, identityRange(tEnc4bFeF.C), 1, 1, nullptr, 0.0f, false, ridgeLambda, "enc4b.fe_conv", &synIn);
   storeConvLayer(sEnc4bFe, "enc4b.fe_conv", false, out);
 
+  // dec3 (ec2 -> ec1, fe ec1 -> 56)
   copyIfHas("dec_add3.up_scale"); copyIfHas("dec_add3.skip_scale");
-  copyConv("dec3.spat_conv"); copyConv("dec3.expd_conv"); copyConv("dec3.proj_conv");
   BatchU8 sDec3In = runUpsampleAdd(sEnc4bU, sSkip3);
   BatchU8 sDec3SpatU, sDec3ExpdU, sDec3OutU;
-  runConvForward(sDec3In,    lDec3Spat, nullptr,     &sDec3SpatU, nullptr);
-  runConvForward(sDec3SpatU, lDec3Expd, nullptr,     &sDec3ExpdU, nullptr);
-  runConvForward(sDec3ExpdU, lDec3Proj, &sDec3SpatU, &sDec3OutU,  nullptr);
+  if (distillAll || targetEc1 < 96 || targetEc2 < 128) {
+    ConvLayer sDec3Spat = distillConvLayerAVX2(sDec3In, tDec3SpatF, ec1Keep, 3, 3, nullptr, 0.0f, true, ridgeLambda, "dec3.spat_conv");
+    runConvForward(sDec3In, sDec3Spat, nullptr, &sDec3SpatU, nullptr);
+    ConvLayer sDec3Expd = distillConvLayerAVX2(sDec3SpatU, tDec3ExpdF, d3mKeep, 1, 1, nullptr, 0.0f, true, ridgeLambda, "dec3.expd_conv");
+    runConvForward(sDec3SpatU, sDec3Expd, nullptr, &sDec3ExpdU, nullptr);
+    float rDec3 = tza.getScalarFloat("dec3.proj_conv.residual_scale", 1.0f);
+    ConvLayer sDec3Proj = distillConvLayerAVX2(sDec3ExpdU, tDec3OutF, ec1Keep, 1, 1, &sDec3SpatU, rDec3, true, ridgeLambda, "dec3.proj_conv");
+    runConvForward(sDec3ExpdU, sDec3Proj, &sDec3SpatU, &sDec3OutU, nullptr);
+    storeConvLayer(sDec3Spat, "dec3.spat_conv", false, out);
+    storeConvLayer(sDec3Expd, "dec3.expd_conv", false, out);
+    storeConvLayer(sDec3Proj, "dec3.proj_conv", true,  out);
+  } else {
+    copyConv("dec3.spat_conv"); copyConv("dec3.expd_conv"); copyConv("dec3.proj_conv");
+    runConvForward(sDec3In,    lDec3Spat, nullptr,     &sDec3SpatU, nullptr);
+    runConvForward(sDec3SpatU, lDec3Expd, nullptr,     &sDec3ExpdU, nullptr);
+    runConvForward(sDec3ExpdU, lDec3Proj, &sDec3SpatU, &sDec3OutU,  nullptr);
+  }
   ConvLayer sDec3Fe   = distillConvLayerAVX2(sDec3OutU, tDec3FeF, identityRange(56), 1, 1, nullptr, 0.0f, false, ridgeLambda, "dec3.fe_conv", &synIn);
   storeConvLayer(sDec3Fe, "dec3.fe_conv", false, out);
 
@@ -1682,12 +2445,15 @@ int main(int argc, char** argv) {
   // dec1 (64->64, 64->128->64, fe 64->56)
   copyIfHas("dec_add1.up_scale"); copyIfHas("dec_add1.skip_scale");
   BatchU8 sDec1In = runUpsampleAdd(sDec2OutU, sSkip1);
-  ConvLayer sDec1Spat = distillConvLayerAVX2(sDec1In, tDec1SpatF, mcKeep, 3, 3, nullptr, 0.0f, true, ridgeLambda, "dec1.spat_conv");
+  BatchF32 tDec1SpatTarget = useDistilledMcb ? projectTeacherUnshuffled128(tDec1SpatF, embDist, targetMcb) : tDec1SpatF;
+  BatchF32 tDec1OutTarget  = useDistilledMcb ? projectTeacherUnshuffled128(tDec1OutF,  embDist, targetMcb) : tDec1OutF;
+  std::vector<int> dec1Keep = useDistilledMcb ? identityRange(targetMcb * 4) : mcKeep;
+  ConvLayer sDec1Spat = distillConvLayerAVX2(sDec1In, tDec1SpatTarget, dec1Keep, 3, 3, nullptr, 0.0f, true, ridgeLambda, "dec1.spat_conv");
   BatchU8 sDec1SpatU; runConvForward(sDec1In, sDec1Spat, nullptr, &sDec1SpatU, nullptr);
   ConvLayer sDec1Expd = distillConvLayerAVX2(sDec1SpatU, tDec1ExpdF, d1mKeep, 1, 1, nullptr, 0.0f, true, ridgeLambda, "dec1.expd_conv");
   BatchU8 sDec1ExpdU; runConvForward(sDec1SpatU, sDec1Expd, nullptr, &sDec1ExpdU, nullptr);
   float rDec1 = tza.getScalarFloat("dec1.proj_conv.residual_scale", 1.0f);
-  ConvLayer sDec1Proj = distillConvLayerAVX2(sDec1ExpdU, tDec1OutF, mcKeep, 1, 1, &sDec1SpatU, rDec1, true, ridgeLambda, "dec1.proj_conv");
+  ConvLayer sDec1Proj = distillConvLayerAVX2(sDec1ExpdU, tDec1OutTarget, dec1Keep, 1, 1, &sDec1SpatU, rDec1, true, ridgeLambda, "dec1.proj_conv");
   BatchU8 sDec1OutU; runConvForward(sDec1ExpdU, sDec1Proj, &sDec1SpatU, &sDec1OutU, nullptr);
   ConvLayer sDec1Fe   = distillConvLayerAVX2(sDec1OutU, tDec1FeF, identityRange(56), 1, 1, nullptr, 0.0f, false, ridgeLambda, "dec1.fe_conv", &synIn);
   storeConvLayer(sDec1Spat, "dec1.spat_conv", false, out);
@@ -1741,6 +2507,33 @@ int main(int argc, char** argv) {
                 << " histWgt=" << (sWgt/cnt) << " w_eff=" << (sWeff/cnt)
                 << " (leak 1-w=" << (1.0 - sWeff/cnt) << ") pyrBlend=" << (sPyr/cnt) << "\n";
     }
+    // Also check Disoccluded Pixels (inp[13] < 0.5f, targetAge > 0): MUST reject stale history (w_eff -> 0)!
+    double dTGate = 0.0, dSGate = 0.0, dTWeff = 0.0, dSWeff = 0.0;
+    size_t dCnt = 0;
+    for (int b = 0; b < numPatches; ++b) {
+      if (scenes[static_cast<size_t>(b) * patchSize * patchSize].targetAge == 0) continue;
+      for (int hh = 0; hh < (patchSize >> 1); ++hh) {
+        for (int hw = 0; hw < (patchSize >> 1); ++hw) {
+          const float* tf = tDec0FeF.pix(b, hh, hw);
+          const float* sf = sDec0FeF.pix(b, hh, hw);
+          for (int sub = 0; sub < 4; ++sub) {
+            const float* inp = synIn.pix(b, hh * 2 + (sub >> 1), hw * 2 + (sub & 1));
+            if (inp[13] >= 0.5f) continue;
+            float tg = sig(tf[19 * 4 + sub] / 32.0f), sg = sig(sf[19 * 4 + sub] / 32.0f);
+            float tw = sig(tf[29 * 4 + sub] / 32.0f), sw = sig(sf[29 * 4 + sub] / 32.0f);
+            dTGate += tg; dSGate += sg;
+            dTWeff += tg * tw * accSc;
+            dSWeff += sg * sw * accSc;
+            dCnt++;
+          }
+        }
+      }
+    }
+    if (dCnt > 0) {
+      std::cout << "  [Disoccluded Pixels (" << dCnt << ")]"
+                << "\n    Teacher: histGate=" << std::setprecision(4) << (dTGate/dCnt) << " w_eff=" << (dTWeff/dCnt)
+                << "\n    Student: histGate=" << (dSGate/dCnt) << " w_eff=" << (dSWeff/dCnt) << "\n";
+    }
   }
   {
     auto checkPyrLevel = [&](const char* lvlName, const BatchF32& tFe, const ConvLayer& sFeL, const BatchU8& sIn) {
@@ -1776,7 +2569,8 @@ int main(int argc, char** argv) {
 
   saveTzaFile(outPath, out);
   double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
-  std::cout << "\nWrote Lite-A TZA: " << outPath << " (" << out.size() << " tensors) in "
+  std::cout << "\nWrote " << (isLiteB ? "Lite-B" : "Lite-A") << " TZA: " << outPath
+            << " (" << out.size() << " tensors) in "
             << std::fixed << std::setprecision(2) << totalSec << " s.\n";
   return 0;
 }

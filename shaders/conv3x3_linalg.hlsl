@@ -69,6 +69,12 @@ RWByteAddressBuffer     OutDst   : register(u0); // [H][W][OC] U8 HWC
   #define NUM_OC_WAVES 4u
   #define TOTAL_WAVES  8u
   #define WG_THREADS   256
+#elif CONV3X3_OC_TILE == 48
+  // 6 waves [192] (Lite-B OC=48) = 2 rowQuads (4 rows each) x 3 OC-thirds (16 OC each)
+  // Each wave computes 4 rows x 16 OC = 4 accumulators (32 VGPRs), 4 WMMAs per matB load, 0% waste!
+  #define NUM_OC_WAVES 3u
+  #define TOTAL_WAVES  6u
+  #define WG_THREADS   192
 #else
   // 16 waves [512] (4x4 SIMDs balanced) = 2 rowQuads (4 rows each) x 8 OC-eighths (16 OC each)
   // Each wave computes 4 rows x 16 OC = 4 accumulators (32 VGPRs), 4 WMMAs per matB load, 0% waste!
@@ -244,7 +250,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             int ih    = int(y0) + int(ry) - 1;
             int iw    = int(x0) + int(rx) - 1;
             uint4 val4 = uint4(0u, 0u, 0u, 0u);
-            if (ih >= 0 && ih < int(H) && iw >= 0 && iw < int(W)) {
+            if ((ic0 + hSub * 16u) < C3_IC && ih >= 0 && ih < int(H) && iw >= 0 && iw < int(W)) {
                 uint4 s4 = InSrc.Load4((uint(ih) * W + uint(iw)) * C3_IC + hSub * 16u + ic0);
     #if CONV3X3_UPSRC == 1
                 uint4 u4 = InUpSrc.Load4((uint(ih >> 1) * upW + uint(iw >> 1)) * C3_IC + hSub * 16u + ic0);
@@ -265,7 +271,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
   #else
         if (haloValid) {
             uint4 val4 = uint4(0u, 0u, 0u, 0u);
-            if (haloInBounds) {
+            if (haloInBounds && (ic0 + haloSub * 16u) < C3_IC) {
                 uint4 s4 = InSrc.Load4(haloSrcBase + ic0);
   #if CONV3X3_UPSRC == 1
                 uint4 u4 = InUpSrc.Load4(haloUpBase + ic0);
@@ -288,6 +294,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         // Process both 16-channel K-slices from gsHalo before the next barrier!
         [unroll]
         for (uint sub = 0u; sub < 2u; ++sub) {
+            if (ic0 + sub * 16u >= C3_IC) break;
             uint haloByteBase = sub * (180u * 16u);
             uint sliceBase = ((ic0 >> 4) + sub) * sliceBytes + ocBytes;
             [unroll]
@@ -345,8 +352,8 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     float4 sc = float4(ScaleBuf[oBase + 0u], ScaleBuf[oBase + 1u], ScaleBuf[oBase + 2u], ScaleBuf[oBase + 3u]);
     float4 bi = float4(BiasBuf[oBase + 0u],  BiasBuf[oBase + 1u],  BiasBuf[oBase + 2u],  BiasBuf[oBase + 3u]);
 
-#if CONV3X3_OC_TILE == 96
-    // OC=96 (12 waves): wave-local epilogue avoids 12-wave cross-WG sync & integer /6 division
+#if CONV3X3_OC_TILE == 96 || CONV3X3_OC_TILE == 48
+    // OC=96/48: wave-local epilogue avoids cross-WG sync & non-power-of-two division
     uint oy0 = y0 + baseRow;
     [unroll]
     for (uint r = 0u; r < 4u; ++r) {

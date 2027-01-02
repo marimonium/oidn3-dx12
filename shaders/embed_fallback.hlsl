@@ -11,6 +11,9 @@
 #ifndef EMBED_TEMPORAL
 #define EMBED_TEMPORAL 0
 #endif
+#ifndef EMBED_MID_C
+#define EMBED_MID_C 64
+#endif
 #ifndef EMBED_OUT_C
 #define EMBED_OUT_C 32
 #endif
@@ -226,13 +229,13 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                              BiasB[oc4 * 4u + 2u], BiasB[oc4 * 4u + 3u]);
     }
 
-    for (uint m = 0u; m < 64u; m += 4u) {
+    for (uint m = 0u; m < uint(EMBED_MID_C); m += 4u) {
         float4 a4 = float4(BiasA[m + 0u], BiasA[m + 1u], BiasA[m + 2u], BiasA[m + 3u]);
 
 #if EMBED_TEMPORAL == 0
         [unroll]
         for (uint ic = 0u; ic < 9u; ++ic) {
-            float4 w4 = asfloat(WeightA.Load4((ic * 64u + m) * 4u));
+            float4 w4 = asfloat(WeightA.Load4((ic * uint(EMBED_MID_C) + m) * 4u));
             a4 += x[ic] * w4;
         }
 #else
@@ -241,8 +244,8 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             uint pk = xPack[p];
             float x0 = f16tof32(pk);
             float x1 = f16tof32(pk >> 16);
-            float4 w0 = asfloat(WeightA.Load4(((p * 2u + 0u) * 64u + m) * 4u));
-            float4 w1 = asfloat(WeightA.Load4(((p * 2u + 1u) * 64u + m) * 4u));
+            float4 w0 = asfloat(WeightA.Load4(((p * 2u + 0u) * uint(EMBED_MID_C) + m) * 4u));
+            float4 w1 = asfloat(WeightA.Load4(((p * 2u + 1u) * uint(EMBED_MID_C) + m) * 4u));
             a4 += x0 * w0;
             a4 += x1 * w1;
         }

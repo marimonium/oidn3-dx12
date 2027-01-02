@@ -11,6 +11,9 @@
 #if !defined(EMBED_TEMPORAL)
   #define EMBED_TEMPORAL -1
 #endif
+#if !defined(EMBED_MID_C)
+  #define EMBED_MID_C 64
+#endif
 #if !defined(EMBED_OUT_C)
   #define EMBED_OUT_C 32
 #endif
@@ -112,8 +115,8 @@ uint4 transpose4x4Bytes(uint q0, uint q1, uint q2, uint q3) {
 #else
   #define GS_IN_STRIDE 32u
 #endif
-#define GS_MID_STRIDE 72u
-groupshared float16_t gsWork[EMBED_WAVES * 16 * GS_MID_STRIDE]; // 2.25 KB/wave (holds gsIn then gsMid)
+#define GS_MID_STRIDE (uint(EMBED_MID_C) + 8u)
+groupshared float16_t gsWork[EMBED_WAVES * 16 * GS_MID_STRIDE]; // holds gsIn then gsMid
 groupshared float     gsAcc[EMBED_WAVES * 16 * 16];             // 1.0 KB/wave (also stages gsOutPacked via asfloat)
 #endif
 
@@ -168,7 +171,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             x[ch + 0u] = float16_t(nrm.x); x[ch + 1u] = float16_t(nrm.y); x[ch + 2u] = float16_t(nrm.z);
         }
     }
-    using MatA = Matrix<ComponentType::F16, 64, 16, MatrixUse::A, MatrixScope::Thread>;
+    using MatA = Matrix<ComponentType::F16, EMBED_MID_C, 16, MatrixUse::A, MatrixScope::Thread>;
   #else
     vector<float16_t, 32> x = (float16_t)0.0h;
     if (hDst < imgH && wDst < imgW) {
@@ -255,17 +258,17 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         x[22] = float16_t(sumHid.x); x[23] = float16_t(sumHid.y);
         x[24] = float16_t(sumHid.z); x[25] = float16_t(sumHid.w);
     }
-    using MatA = Matrix<ComponentType::F16, 64, 32, MatrixUse::A, MatrixScope::Thread>;
+    using MatA = Matrix<ComponentType::F16, EMBED_MID_C, 32, MatrixUse::A, MatrixScope::Thread>;
   #endif
 
     // conv_a + ReLU directly in registers via MulOptimal (F16 output avoids AMD RDNA 4 fdot2 bug on F32 output)
     MatA matA = MatA::Load<MatrixLayout::MulOptimal>(WeightA, 0u, 0u);
-    vector<float16_t, 64> midRaw = Multiply<float16_t>(matA, x);
-    vector<float16_t, 64> mid;
-    [unroll] for (uint i = 0u; i < 64u; ++i) mid[i] = float16_t(max(float(midRaw[i]) + asfloat(BiasA.Load(i * 4u)), 0.0f));
+    vector<float16_t, EMBED_MID_C> midRaw = Multiply<float16_t>(matA, x);
+    vector<float16_t, EMBED_MID_C> mid;
+    [unroll] for (uint i = 0u; i < uint(EMBED_MID_C); ++i) mid[i] = float16_t(max(float(midRaw[i]) + asfloat(BiasA.Load(i * 4u)), 0.0f));
 
     // conv_b directly in registers via MulOptimal!
-    using MatB = Matrix<ComponentType::F16, EMBED_OUT_C, 64, MatrixUse::A, MatrixScope::Thread>;
+    using MatB = Matrix<ComponentType::F16, EMBED_OUT_C, EMBED_MID_C, MatrixUse::A, MatrixScope::Thread>;
     MatB matB = MatB::Load<MatrixLayout::MulOptimal>(WeightB, 0u, 0u);
     vector<float16_t, EMBED_OUT_C> outRaw = Multiply<float16_t>(matB, mid);
     vector<float, EMBED_OUT_C> outF;
@@ -559,16 +562,17 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     }
     EMBED_BARRIER();
 
-    // 2. conv_a: [16 x inCPadded] F16 * [inCPadded x 64] F16 (K-sliced stride=32B) -> accA[4] in registers
-    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE> accA[4];
-    [unroll] for (uint k = 0u; k < 4u; ++k)
+    // 2. conv_a: [16 x inCPadded] F16 * [inCPadded x EMBED_MID_C] F16 (K-sliced stride=32B) -> accA in registers
+  #define EMB_A_TILES (EMBED_MID_C / 16)
+    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE> accA[EMB_A_TILES];
+    [unroll] for (uint k = 0u; k < uint(EMB_A_TILES); ++k)
         accA[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
 
 #if EMBED_TEMPORAL == 0
     {
         auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
             gsWork, workWaveBase, 16u, MatrixLayout::RowMajor);
-        [unroll] for (uint k = 0u; k < 4u; ++k) {
+        [unroll] for (uint k = 0u; k < uint(EMB_A_TILES); ++k) {
             uint ocTile = k * 16u;
             uint wOffBytes = (ocTile * 16u) * 2u;
             auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
@@ -580,9 +584,9 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     [unroll] for (uint icTile = 0u; icTile < 32u; icTile += 16u) {
         auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
             gsWork, workWaveBase + icTile, 32u, MatrixLayout::RowMajor);
-        [unroll] for (uint k = 0u; k < 4u; ++k) {
+        [unroll] for (uint k = 0u; k < uint(EMB_A_TILES); ++k) {
             uint ocTile = k * 16u;
-            uint wOffBytes = (((icTile >> 4) * 64u) + ocTile) * 16u * 2u;
+            uint wOffBytes = (((icTile >> 4) * uint(EMBED_MID_C)) + ocTile) * 16u * 2u;
             auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
                 WeightA, wOffBytes, 16u * 2u, MatrixLayout::ColMajor);
             accA[k].MultiplyAccumulate(matA, matB);
@@ -592,19 +596,19 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     for (uint icTile = 0u; icTile < inCPadded; icTile += 16u) {
         auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
             gsWork, workWaveBase + icTile, 32u, MatrixLayout::RowMajor);
-        [unroll] for (uint k = 0u; k < 4u; ++k) {
+        [unroll] for (uint k = 0u; k < uint(EMB_A_TILES); ++k) {
             uint ocTile = k * 16u;
-            uint wOffBytes = (((icTile >> 4) * 64u) + ocTile) * 16u * 2u;
+            uint wOffBytes = (((icTile >> 4) * uint(EMBED_MID_C)) + ocTile) * 16u * 2u;
             auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
                 WeightA, wOffBytes, 16u * 2u, MatrixLayout::ColMajor);
             accA[k].MultiplyAccumulate(matA, matB);
         }
     }
 #endif
-    EMBED_BARRIER(); // gsIn in gsWork is now dead -> reuse gsWork as padded gsMid (stride=72 halfs)!
+    EMBED_BARRIER(); // gsIn in gsWork is now dead -> reuse gsWork as padded gsMid!
 
     uint oLane = lane & 15u;
-    [unroll] for (uint k = 0u; k < 4u; ++k) {
+    [unroll] for (uint k = 0u; k < uint(EMB_A_TILES); ++k) {
         uint ocTile = k * 16u;
         accA[k].Store(gsAcc, accWaveBase, 16u, MatrixLayout::RowMajor);
         EMBED_BARRIER();
@@ -618,12 +622,12 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         EMBED_BARRIER();
     }
 
-    // 3. conv_b: [16 x 64] F16 * [64 x EMBED_OUT_C] F16 (K-sliced stride=32B) -> accB in registers
+    // 3. conv_b: [16 x EMBED_MID_C] F16 * [EMBED_MID_C x EMBED_OUT_C] F16 (K-sliced stride=32B) -> accB in registers
   #define EMB_B_TILES (EMBED_OUT_C / 16)
     Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE> accB[EMB_B_TILES];
     [unroll] for (uint k = 0u; k < uint(EMB_B_TILES); ++k)
         accB[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
-    [unroll] for (uint icTile = 0u; icTile < 64u; icTile += 16u) {
+    [unroll] for (uint icTile = 0u; icTile < uint(EMBED_MID_C); icTile += 16u) {
         auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
             gsWork, workWaveBase + icTile, GS_MID_STRIDE, MatrixLayout::RowMajor);
         [unroll] for (uint k = 0u; k < uint(EMB_B_TILES); ++k) {

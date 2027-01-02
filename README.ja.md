@@ -26,7 +26,7 @@ Intel® Open Image Denoise 3 ([`RenderKit/oidn` `oidn3` branch](https://github.c
   - `--spp <N>` および実行中 `+` / `-` キーでサンプル数を自在に変更可能（1〜64 spp）。
 - **ゼロコピー GPU 完結 OIDN 3 実行 (`Denoiser::recordGpu`)**:
   - CPU-GPU 間コピーを一切行わず、サンプルのコマンドリストへ OIDN 3 全パスを直接記録。
-  - **Spatial (`K=5`) ↔ Temporal (`K=3`, 最大 3× 超解像＋Halton ジッター)** を起動オプションまたは **`M` キー** でリアルタイム切替可能。スプリット比較（`S`）、IBL 切替（`I`）、AOV 可視化（`1`〜`6`）対応。
+  - **Spatial (`K=5`) ↔ Temporal (`K=3`, 最大 3× 超解像＋Halton ジッター)** を起動オプションまたは **`M` キー** でリアルタイム切替可能。さらに軽量蒸留モデル（**Lite-A / Lite-B**：**`L` キー**）と実験的 Pyramid Albedo Demodulation（**`A` キー**）、スプリット比較（`S`）、IBL 切替（`I`）、AOV 可視化（`1`〜`6`）に対応。詳細は [docs/lite_distillation.ja.md](docs/lite_distillation.ja.md) を参照してください。
 
 ---
 
@@ -91,6 +91,8 @@ OIDN 3 の全パイプライン（前処理・量子化 KPU-Net 推論・マル�
 | **Spatial** | `1280×720 → 1280×720` | 1 | 1.28 ms | 3.70 ms | **4.98 ms** | **200.8 FPS** |
 | **Spatial** | `1280×720 → 1280×720` | 4 | 4.37 ms | 3.43 ms | **7.80 ms** | **128.3 FPS** |
 | **Temporal 1.5×** | `1280×720 → 1920×1080` | 1 | 1.27 ms | 8.34 ms | **9.61 ms** | **104.1 FPS** |
+| **Temporal 1.5× (Lite-B `dc0=128`)** | `1280×720 → 1920×1080` | 1 | 1.23 ms | **5.42 ms** | **6.65 ms** | **150.4 FPS** |
+| **Temporal 1.5× (Lite-B `dc0=64`)** | `1280×720 → 1920×1080` | 1 | 1.18 ms | **4.45 ms** | **5.63 ms** | **177.5 FPS** |
 | **Temporal 1.5×** | `1280×720 → 1920×1080` | 4 | 4.38 ms | 8.06 ms | **12.44 ms** | **80.4 FPS** |
 | **Spatial 1080p** | `1920×1080 → 1920×1080` | 1 | 1.94 ms | **7.50 ms** | **9.44 ms** | **105.9 FPS** |
 

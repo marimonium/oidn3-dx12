@@ -47,6 +47,8 @@ DirectX 12 **DXR 1.1 `RayQuery`（1 Dispatch）** によるリアルタイム・
 | キー | 機能 |
 |---|---|
 | `M` | **Spatial ↔ Temporal** リアルタイム切替 |
+| `L` | Temporal モデル切替（**Normal → Lite-A → Lite-B**） |
+| `A` | 実験的 **Pyramid Albedo Demodulation** ON / OFF |
 | `D` | デノイザー ON / OFF |
 | `S` | スプリットスクリーン比較（左: Noisy / 右: Denoised） |
 | `I` | **HDR IBL 重要度サンプリング ON / OFF** |

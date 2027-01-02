@@ -26,7 +26,7 @@ The included [`sample/`](sample/README.md) application (`oidn3_dx12_sample`) dem
   - Configurable sample count via `--spp <N>` and live `+` / `-` hotkeys (`1..64` spp).
 - **Zero-Copy GPU-Resident OIDN 3 (`Denoiser::recordGpu`)**:
   - Records the entire OIDN 3 inference graph directly onto the sample's command list with zero CPU-GPU copies.
-  - Live **Spatial (`K=5`) ↔ Temporal (`K=3`, up to 3× upscaling + Halton jitter)** switching via `--mode` or the **`M`** hotkey, split-screen comparison (**`S`**), IBL toggle (**`I`**), and G-Buffer AOV views (**`1`–`6`**).
+  - Live **Spatial (`K=5`) ↔ Temporal (`K=3`, up to 3× upscaling + Halton jitter)** switching via `--mode` or the **`M`** hotkey, distilled Lite Temporal models (**Lite-A / Lite-B** via **`L`**), experimental Pyramid Albedo Demodulation (**`A`**), split-screen comparison (**`S`**), IBL toggle (**`I`**), and G-Buffer AOV views (**`1`–`6`**). See [docs/lite_distillation.md](docs/lite_distillation.md) for details.
 
 ---
 
@@ -93,6 +93,8 @@ Implements the complete OIDN 3 Spatial (`rtvsd`) and Temporal+Upscaling (`rtvtdu
 | **Spatial** | `1280×720 → 1280×720` | 1 | 1.28 ms | 3.70 ms | **4.98 ms** | **200.8 FPS** |
 | **Spatial** | `1280×720 → 1280×720` | 4 | 4.37 ms | 3.43 ms | **7.80 ms** | **128.3 FPS** |
 | **Temporal 1.5×** | `1280×720 → 1920×1080` | 1 | 1.27 ms | 8.34 ms | **9.61 ms** | **104.1 FPS** |
+| **Temporal 1.5× (Lite-B `dc0=128`)** | `1280×720 → 1920×1080` | 1 | 1.23 ms | **5.42 ms** | **6.65 ms** | **150.4 FPS** |
+| **Temporal 1.5× (Lite-B `dc0=64`)** | `1280×720 → 1920×1080` | 1 | 1.18 ms | **4.45 ms** | **5.63 ms** | **177.5 FPS** |
 | **Temporal 1.5×** | `1280×720 → 1920×1080` | 4 | 4.38 ms | 8.06 ms | **12.44 ms** | **80.4 FPS** |
 | **Spatial 1080p** | `1920×1080 → 1920×1080` | 1 | 1.94 ms | **7.50 ms** | **9.44 ms** | **105.9 FPS** |
 

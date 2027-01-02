@@ -56,6 +56,8 @@ A real-time path-tracing sample integrating DirectX 12 **DXR 1.1 `RayQuery` (1 D
 | Key | Action |
 |---|---|
 | `M` | Toggle **Spatial ↔ Temporal** live |
+| `L` | Cycle Temporal model (**Normal → Lite-A → Lite-B**) |
+| `A` | Toggle experimental **Pyramid Albedo Demodulation** ON / OFF |
 | `D` | Toggle Denoiser ON / OFF |
 | `S` | Toggle Split-Screen (Left: Noisy / Right: Denoised) |
 | `I` | Toggle **HDR IBL Importance Sampling** ON / OFF |
