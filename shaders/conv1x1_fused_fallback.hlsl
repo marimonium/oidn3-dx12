@@ -46,7 +46,17 @@ StructuredBuffer<float> FeBias    : register(t9); // [feOCPadded] (FUSE_TYPE==2)
 RWByteAddressBuffer     OutDst0   : register(u0); // OutPooled (0), OutFe (1), OutProj (2)
 RWByteAddressBuffer     OutDst1   : register(u1); // OutFe (2)
 
-#if FUSE_MC == 192
+#if FUSE_MC == 128
+  #define FUSE_IC_U    64u
+  #define FUSE_IC_SDW  20u   // 16 dw + 4 dw pad
+  #define FUSE_MC_U    128u
+  #define FUSE_MC_SDW  36u   // 32 dw + 4 dw pad
+  #define EXPD_CH      8u    // 16 groups x 8 = 128
+  #define EXPD_DW      2u
+  #define PROJ_OC_U    64u
+  #define PROJ_CH      8u    // 8 groups x 8 = 64
+  #define PROJ_DW      2u
+#elif FUSE_MC == 192
   #define FUSE_IC_U    96u
   #define FUSE_IC_SDW  28u   // 24 dw + 4 dw pad
   #define FUSE_MC_U    192u

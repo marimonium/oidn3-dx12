@@ -101,10 +101,12 @@ struct SampleOptions {
   bool enableDebug = false;
   bool enableThreadMulOptF16 = true;
   bool enableThreadMulOptI8 = false;
+  bool useLite = false;
   bool vsync = false;
   std::string iblPath;
   std::string spatialWeights;
   std::string temporalWeights;
+  std::string liteWeights;
   std::string shaderDir;
   std::string savePrefix;
 };
@@ -128,6 +130,8 @@ void printUsage() {
     "  --vsync                        Enable VSync presentation\n"
     "  --spatial-weights <path.tza>   Spatial OIDN 3 weights (auto-detected if omitted)\n"
     "  --temporal-weights <path.tza>  Temporal OIDN 3 weights (auto-detected if omitted)\n"
+    "  --lite-weights <path.tza>      Lite-A Temporal OIDN 3 weights (auto-detected if omitted)\n"
+    "  --lite                         Start in Lite-A Temporal mode\n"
     "  --shader-dir <dir>             Shader DXIL directory (auto-detected if omitted)\n"
     "  --backend auto|linalg|fallback Compute backend (default: auto)\n"
     "  --no-thread-mulopt-f16         Disable Thread-scope MulOptimal F16 for input_embed\n"
@@ -138,6 +142,7 @@ void printUsage() {
     "  --help                         Show this help\n\n"
     "Interactive Window Controls:\n"
     "  M          Toggle Spatial <-> Temporal denoiser mode live\n"
+    "  L          Toggle Normal Temporal <-> Lite-A Temporal live\n"
     "  D          Toggle Denoiser ON / OFF\n"
     "  S          Toggle Split-Screen (Noisy vs Denoised)\n"
     "  1..6       View: 1=Denoised/Split, 2=Noisy, 3=Albedo, 4=Normal, 5=Rough/Depth, 6=Motion\n"
@@ -161,6 +166,7 @@ struct PresentCB {
 
 struct RuntimeState {
   FilterMode mode = FilterMode::Spatial;
+  bool useLite = false;
   bool denoiseEnabled = true;
   bool splitMode = false;
   bool iblEnabled = true;
@@ -168,6 +174,7 @@ struct RuntimeState {
   uint32_t spp = 1;
   bool paused = false;
   bool requestModeSwitch = false;
+  bool requestLiteSwitch = false;
   bool requestHistoryReset = false;
   bool running = true;
 };
@@ -188,6 +195,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           return 0;
         case 'M':
           st->requestModeSwitch = true;
+          return 0;
+        case 'L':
+          st->requestLiteSwitch = true;
           return 0;
         case 'D':
           st->denoiseEnabled = !st->denoiseEnabled;
@@ -348,6 +358,8 @@ int main(int argc, char** argv) {
       else if (a == "--thread-mulopt-i8") opt.enableThreadMulOptI8 = true;
       else if (a == "--spatial-weights")  opt.spatialWeights = need("--spatial-weights");
       else if (a == "--temporal-weights") opt.temporalWeights = need("--temporal-weights");
+      else if (a == "--lite-weights")     opt.liteWeights = need("--lite-weights");
+      else if (a == "--lite")             opt.useLite = true;
       else if (a == "--shader-dir")       opt.shaderDir = need("--shader-dir");
       else if (a == "--save-prefix")      opt.savePrefix = need("--save-prefix");
       else throw std::runtime_error("Unknown argument: " + a);
@@ -369,6 +381,11 @@ int main(int argc, char** argv) {
       "third_party\\oidn\\weights\\rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza",
       exeDir + "\\..\\third_party\\oidn\\weights\\rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza",
       exeDir + "\\..\\..\\third_party\\oidn\\weights\\rtvtdu_col_dsalb_nrm_rgh_z_mvzb_i8.tza"
+    });
+    opt.liteWeights = resolvePath(opt.liteWeights, {
+      "third_party\\oidn\\weights\\rtvtdu_lite_a_i8.tza",
+      exeDir + "\\..\\third_party\\oidn\\weights\\rtvtdu_lite_a_i8.tza",
+      exeDir + "\\..\\..\\third_party\\oidn\\weights\\rtvtdu_lite_a_i8.tza"
     });
 
     if (opt.mode == FilterMode::Spatial && (opt.outWidth != opt.width || opt.outHeight != opt.height)) {
@@ -450,23 +467,32 @@ int main(int argc, char** argv) {
 
     std::unique_ptr<Denoiser> spatialDenoiser;
     std::unique_ptr<Denoiser> temporalDenoiser;
+    std::unique_ptr<Denoiser> liteTemporalDenoiser;
 
-    auto ensureDenoiserForMode = [&](FilterMode m) -> Denoiser& {
+    auto ensureDenoiserForMode = [&](FilterMode m, bool lite = false) -> Denoiser& {
       if (m == FilterMode::Spatial) {
         if (!spatialDenoiser) spatialDenoiser = makeDenoiser(FilterMode::Spatial, opt.spatialWeights);
         return *spatialDenoiser;
+      } else if (lite) {
+        if (!liteTemporalDenoiser) liteTemporalDenoiser = makeDenoiser(FilterMode::Temporal, opt.liteWeights);
+        return *liteTemporalDenoiser;
       } else {
         if (!temporalDenoiser) temporalDenoiser = makeDenoiser(FilterMode::Temporal, opt.temporalWeights);
         return *temporalDenoiser;
       }
     };
 
-    Denoiser& initialDenoiser = ensureDenoiserForMode(opt.mode);
+    if (opt.useLite && opt.mode != FilterMode::Temporal) {
+      std::cout << "[Info] --lite enables Temporal Lite-A; switching mode to Temporal.\n";
+      opt.mode = FilterMode::Temporal;
+    }
+
+    Denoiser& initialDenoiser = ensureDenoiserForMode(opt.mode, opt.useLite);
     const auto& info = initialDenoiser.getDeviceInfo();
     std::cout << "Adapter : " << info.adapterName << " (DXR Tier 1.1 + SM 6." << (info.highestShaderModel & 0xF) << ")\n";
     std::cout << "OIDN 3  : " << (info.usingLinAlg ? "SM6.10_dx::linalg::Matrix" : "SM6.6_Fallback")
               << " | ThreadMulOpt(F16=" << info.usingThreadMulOptF16 << ",I8=" << info.usingThreadMulOptI8 << ")\n";
-    std::cout << "Mode    : " << (opt.mode == FilterMode::Temporal ? "Temporal" : "Spatial")
+    std::cout << "Mode    : " << (opt.mode == FilterMode::Temporal ? (opt.useLite ? "Temporal(Lite-A)" : "Temporal") : "Spatial")
               << " | Render=" << opt.width << "x" << opt.height
               << " -> Output=" << opt.outWidth << "x" << opt.outHeight
               << " | SPP=" << opt.spp << " | Bounces=" << opt.maxBounces << "\n";
@@ -578,6 +604,7 @@ int main(int argc, char** argv) {
     // 7. Optional Interactive Win32 Window + DXGI SwapChain + Display UAV Texture
     RuntimeState state;
     state.mode = opt.mode;
+    state.useLite = opt.useLite;
     state.denoiseEnabled = opt.enableDenoise;
     state.splitMode = opt.splitScreen;
     state.iblEnabled = opt.enableIbl;
@@ -674,16 +701,31 @@ int main(int argc, char** argv) {
       if (state.requestModeSwitch) {
         state.requestModeSwitch = false;
         state.mode = (state.mode == FilterMode::Spatial) ? FilterMode::Temporal : FilterMode::Spatial;
-        ensureDenoiserForMode(state.mode).resetHistory();
+        ensureDenoiserForMode(state.mode, state.useLite).resetHistory();
         state.requestHistoryReset = true;
         std::cout << "[Mode Switch] Active OIDN 3 mode: "
-                  << (state.mode == FilterMode::Temporal ? "Temporal (K=3)" : "Spatial (K=5)") << "\n";
+                  << (state.mode == FilterMode::Temporal ? (state.useLite ? "Temporal (Lite-A, K=3)" : "Temporal (K=3)") : "Spatial (K=5)") << "\n";
+      }
+
+      if (state.requestLiteSwitch) {
+        state.requestLiteSwitch = false;
+        state.useLite = !state.useLite;
+        state.mode = FilterMode::Temporal;
+        if (state.useLite && !std::filesystem::exists(opt.liteWeights)) {
+          std::cout << "[Lite Switch] Lite-A weights not found: " << opt.liteWeights << " (staying on Normal)\n";
+          state.useLite = false;
+        } else {
+          ensureDenoiserForMode(state.mode, state.useLite).resetHistory();
+          state.requestHistoryReset = true;
+          std::cout << "[Lite Switch] Active Temporal model: "
+                    << (state.useLite ? "Lite-A (mc=64, ec0=64, dc0=64)" : "Normal (full OIDN 3)") << "\n";
+        }
       }
 
       bool resetPrev = false;
       if (state.requestHistoryReset) {
         state.requestHistoryReset = false;
-        ensureDenoiserForMode(state.mode).resetHistory();
+        ensureDenoiserForMode(state.mode, state.useLite).resetHistory();
         resetPrev = true;
       }
 
@@ -768,7 +810,7 @@ int main(int argc, char** argv) {
 
       // (C) Zero-Copy GPU-Resident OIDN 3 Denoising (Spatial or Temporal!)
       if (state.denoiseEnabled) {
-        Denoiser& activeDenoiser = ensureDenoiserForMode(state.mode);
+        Denoiser& activeDenoiser = ensureDenoiserForMode(state.mode, state.useLite);
         GpuFrameInputs gpuIn{};
         gpuIn.color          = gColor.Get();
         gpuIn.albedo         = gAlbedo.Get();
@@ -905,8 +947,8 @@ int main(int argc, char** argv) {
                                      : (!state.denoiseEnabled && state.viewMode == 0 ? L"Noisy(Bypass)" : kViews[state.viewMode]);
         wchar_t title[256];
         swprintf_s(title,
-                   L"OIDN 3 DX12 RayQuery | %ls | %ls | %ux%u->%ux%u | %u spp | IBL:%ls | PT %.2fms + OIDN3 %.2fms = %.2fms (%.0f FPS) [M:Mode S:Split I:IBL +/-:SPP]",
-                   isTemporal ? L"Temporal(K=3)" : L"Spatial(K=5)",
+                   L"OIDN 3 DX12 RayQuery | %ls | %ls | %ux%u->%ux%u | %u spp | IBL:%ls | PT %.2fms + OIDN3 %.2fms = %.2fms (%.0f FPS) [M:Mode L:Lite S:Split I:IBL +/-:SPP]",
+                   isTemporal ? (state.useLite ? L"Temporal-LiteA(K=3)" : L"Temporal(K=3)") : L"Spatial(K=5)",
                    viewStr, opt.width, opt.height, activeOutW, activeOutH, state.spp,
                    state.iblEnabled ? L"ON" : L"OFF",
                    avgPt, avgDn, avgTot, fps);

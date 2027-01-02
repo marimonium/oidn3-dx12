@@ -58,7 +58,29 @@ StructuredBuffer<float> FeBias    : register(t9); // [feOCPadded] (FUSE_TYPE==2)
 RWByteAddressBuffer     OutDst0   : register(u0); // OutPooled (0), OutFe (1), OutProj (2)
 RWByteAddressBuffer     OutDst1   : register(u1); // OutFe (2)
 
-#if FUSE_MC == 192
+#if FUSE_MC == 128
+  #define FUSE_IC      64u
+  #define FUSE_IC_DW   16u
+  #define FUSE_IC_Q    4u    // 64 / 16 bytes
+  #define FUSE_IC_STR  80u   // +16B (+4 dw) LDS padding to avoid bank conflicts
+  #define FUSE_IC_SDW  20u
+  #define FUSE_MC_U    128u
+  #define FUSE_MC_DW   32u
+  #define FUSE_MC_STR  144u  // +16B (+4 dw) LDS padding
+  #define FUSE_MC_SDW  36u
+  #define PROJ_K_TILES 2u    // 4 waves x 32 OC = 64 OC (2 rows x 2 ocHalf)
+  #if FUSE_TYPE == 1
+    // Dec0 (feOCPadded=128): 8 waves [256] -> 12.5 KB LDS, reuses existing Stage 2 verbatim!
+    #define FUSE_WAVES   8u
+    #define FUSE_THREADS 256
+    #define EXPD_K_TILES 1u  // 8 waves x 16 OC = 128
+  #else
+    // Enc0 / Dec1 / Dec2: 4 waves [128] -> 8.5 KB LDS!
+    #define FUSE_WAVES   4u
+    #define FUSE_THREADS 128
+    #define EXPD_K_TILES 2u  // 4 waves x 32 OC = 128
+  #endif
+#elif FUSE_MC == 192
   #define FUSE_IC      96u
   #define FUSE_IC_DW   24u
   #define FUSE_IC_Q    6u    // 96 / 16 bytes
@@ -68,6 +90,7 @@ RWByteAddressBuffer     OutDst1   : register(u1); // OutFe (2)
   #define FUSE_MC_DW   48u
   #define FUSE_MC_STR  208u  // +16B (+4 dw) LDS padding
   #define FUSE_MC_SDW  52u
+  #define PROJ_K_TILES 3u    // 4 waves x 48 OC = 96 OC (2 rows x 2 ocHalf)
   #define FUSE_WAVES   4u
   #define FUSE_THREADS 128
   #define EXPD_K_TILES 3u    // 4 waves x 48 OC = 192
@@ -134,6 +157,9 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
   #if FUSE_MC == 192
             uint pix = q / 6u;
             uint c16 = (q - pix * 6u) * 16u;
+  #elif FUSE_MC == 128
+            uint pix = q >> 2;
+            uint c16 = (q & 3u) << 4;
   #else
             uint pix = q >> 3;
             uint c16 = (q & 7u) << 4;
@@ -156,8 +182,8 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     // Stage 1: expd_conv (32 px x IC from gsC -> 32 px x MC in gsMid)
     // -------------------------------------------------------------------------
 #if FUSE_TYPE == 0
-  #if FUSE_MC == 192
-    uint resCached[3][2];
+  #if FUSE_MC == 192 || FUSE_MC == 128
+    uint resCached[PROJ_K_TILES][2];
   #else
     uint resCached0[2];
     uint resCached1[2];
@@ -192,12 +218,12 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         // cache each lane's 4 (MC=256) or 6 (MC=192) residual words from gsC in VGPRs -> zero InSrc re-reads!
         // Decoder (FUSE_TYPE==2) has 3 stages (tighter VGPR budget) and small L2-hot InSrc -> read InSrc in Stage 2!
 #if FUSE_TYPE == 0
-  #if FUSE_MC == 192
+  #if FUSE_MC == 192 || FUSE_MC == 128
         {
             uint rowPixBase = (waveId >> 1) * 16u;
-            uint ocBase     = (waveId & 1u) * 48u;
+            uint ocBase     = (waveId & 1u) * (PROJ_K_TILES * 16u);
             [unroll]
-            for (uint k = 0u; k < 3u; ++k) {
+            for (uint k = 0u; k < PROJ_K_TILES; ++k) {
                 uint oDw = (ocBase + k * 16u + dw * 4u) >> 2;
                 [unroll]
                 for (uint step = 0u; step < 2u; ++step) {
@@ -260,15 +286,15 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     // =========================================================================
     // FUSE_TYPE == 0: Encoder Stage 2 (proj_conv + VGPR-cached residual + maxpool2x2)
     // =========================================================================
-  #if FUSE_MC == 192
-    // 4 waves: waveId = row * 2 + ocHalf -> each wave computes 1 row x 48 OC (3 accs)
+  #if FUSE_MC == 192 || FUSE_MC == 128
+    // 4 waves: waveId = row * 2 + ocHalf -> each wave computes 1 row x (PROJ_K_TILES * 16) OC
     {
         uint row    = waveId >> 1;
         uint ocHalf = waveId & 1u;
-        uint ocBase = ocHalf * 48u;
+        uint ocBase = ocHalf * (PROJ_K_TILES * 16u);
         uint aRowOff = row * 16u * FUSE_MC_STR;
-        Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc[3];
-        [unroll] for (uint k = 0u; k < 3u; ++k)
+        Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc[PROJ_K_TILES];
+        [unroll] for (uint k = 0u; k < PROJ_K_TILES; ++k)
             acc[k] = Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0);
 
         [loop]
@@ -276,7 +302,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             auto matA = Matrix<ComponentType::U8, 16, 16, MatrixUse::A, MatrixScope::Wave>::Load(
                 gsMid, aRowOff + mc0, FUSE_MC_STR, MatrixLayout::RowMajor);
             [unroll]
-            for (uint k = 0u; k < 3u; ++k) {
+            for (uint k = 0u; k < PROJ_K_TILES; ++k) {
                 uint oc0 = ocBase + k * 16u;
                 auto matB = Matrix<ComponentType::I8, 16, 16, MatrixUse::B, MatrixScope::Wave>::Load<16>(
                     ProjW, ((mc0 >> 4) * FUSE_IC + oc0) * 16u, 16u, MatrixLayout::ColMajor);
@@ -284,13 +310,13 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             }
         }
 
-        // All waves finished reading gsMid -> reuse gsMid[0..895] (3.5 KB) as gsProj!
+        // All waves finished reading gsMid -> reuse gsMid[0..895] as gsProj!
         GroupMemoryBarrierWithGroupSync();
 
         uint cBase = dw * 4u;
         uint rowPixBase = row * 16u;
         [unroll]
-        for (uint k = 0u; k < 3u; ++k) {
+        for (uint k = 0u; k < PROJ_K_TILES; ++k) {
             uint oc0   = ocBase + k * 16u;
             uint oBase = oc0 + cBase;
             uint oDw   = oBase >> 2;
@@ -505,15 +531,15 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     // FUSE_TYPE == 2: Dec1..3 Stage 2 (proj_conv + res -> gsProj & OutDst0)
     //                         Stage 3 (fe_conv from gsProj -> gsMid(shuffle) -> OutDst1)
     // =========================================================================
-  #if FUSE_MC == 192
-    // Stage 2 (4 waves, OC=96): waveId = row * 2 + ocHalf -> 1 row x 48 OC
+  #if FUSE_MC == 192 || FUSE_MC == 128
+    // Stage 2 (4 waves): waveId = row * 2 + ocHalf -> 1 row x (PROJ_K_TILES * 16) OC
     {
         uint row    = waveId >> 1;
         uint ocHalf = waveId & 1u;
-        uint ocBase = ocHalf * 48u;
+        uint ocBase = ocHalf * (PROJ_K_TILES * 16u);
         uint aRowOff = row * 16u * FUSE_MC_STR;
-        Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc[3];
-        [unroll] for (uint k = 0u; k < 3u; ++k)
+        Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave> acc[PROJ_K_TILES];
+        [unroll] for (uint k = 0u; k < PROJ_K_TILES; ++k)
             acc[k] = Matrix<ComponentType::I32, 16, 16, MatrixUse::Accumulator, MatrixScope::Wave>::Splat(0);
 
         [loop]
@@ -521,7 +547,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             auto matA = Matrix<ComponentType::U8, 16, 16, MatrixUse::A, MatrixScope::Wave>::Load(
                 gsMid, aRowOff + mc0, FUSE_MC_STR, MatrixLayout::RowMajor);
             [unroll]
-            for (uint k = 0u; k < 3u; ++k) {
+            for (uint k = 0u; k < PROJ_K_TILES; ++k) {
                 uint oc0 = ocBase + k * 16u;
                 auto matB = Matrix<ComponentType::I8, 16, 16, MatrixUse::B, MatrixScope::Wave>::Load<16>(
                     ProjW, ((mc0 >> 4) * FUSE_IC + oc0) * 16u, 16u, MatrixLayout::ColMajor);
@@ -536,7 +562,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         uint rowPixBase = row * 16u;
         uint iyRow = y0 + row;
         [unroll]
-        for (uint k = 0u; k < 3u; ++k) {
+        for (uint k = 0u; k < PROJ_K_TILES; ++k) {
             uint oc0   = ocBase + k * 16u;
             uint oBase = oc0 + cBase;
             uint oDw   = oBase >> 2;
@@ -561,12 +587,17 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Coalesced 128-bit Store4 of gsMid (aliased gsProj) -> OutDst0 (bufDec2Out / bufDec3Out)
+    // Coalesced 128-bit Store4 of gsMid (aliased gsProj) -> OutDst0 (bufDec1Out / bufDec2Out / bufDec3Out)
     {
-        const uint totalQ = 32u * FUSE_IC_Q; // 192
+        const uint totalQ = 32u * FUSE_IC_Q;
         for (uint q = gidx; q < totalQ; q += uint(FUSE_THREADS)) {
+  #if FUSE_MC == 128
+            uint pix = q >> 2;
+            uint c16 = (q & 3u) << 4;
+  #else
             uint pix = q / 6u;
             uint c16 = (q - pix * 6u) * 16u;
+  #endif
             uint ry  = pix >> 4;
             uint rx  = pix & 15u;
             uint iy  = y0 + ry;

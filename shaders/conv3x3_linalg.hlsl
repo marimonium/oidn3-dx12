@@ -63,6 +63,12 @@ RWByteAddressBuffer     OutDst   : register(u0); // [H][W][OC] U8 HWC
   #define NUM_OC_WAVES 6u
   #define TOTAL_WAVES  12u
   #define WG_THREADS   384
+#elif CONV3X3_OC_TILE == 64
+  // 8 waves [256] (Lite-A OC=64) = 2 rowQuads (4 rows each) x 4 OC-quarters (16 OC each)
+  // Each wave computes 4 rows x 16 OC = 4 accumulators (32 VGPRs), 4 WMMAs per matB load, 0% waste!
+  #define NUM_OC_WAVES 4u
+  #define TOTAL_WAVES  8u
+  #define WG_THREADS   256
 #else
   // 16 waves [512] (4x4 SIMDs balanced) = 2 rowQuads (4 rows each) x 8 OC-eighths (16 OC each)
   // Each wave computes 4 rows x 16 OC = 4 accumulators (32 VGPRs), 4 WMMAs per matB load, 0% waste!
@@ -102,8 +108,8 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     uint rowQuad = (waveId >= NUM_OC_WAVES) ? 1u : 0u; // 0 => rows (0..3), 1 => rows (4..7)
     uint ocWave  = waveId - rowQuad * NUM_OC_WAVES;    // 0 .. NUM_OC_WAVES-1
 #if CONV3X3_STATIC_OC == CONV3X3_OC_TILE
-    uint oc0     = ocWave * 16u;
-    uint ocSafe  = oc0;
+    uint oc0 = ocWave * 16u;
+    uint ocSafe = oc0;
 #else
     uint oc0     = ocGroup + ocWave * 16u;
     uint ocSafe  = min(oc0, C3_OC - 16u);
@@ -229,6 +235,34 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 
     [loop]
     for (uint ic0 = 0u; ic0 < C3_IC; ic0 += 32u) {
+  #if WG_THREADS < 360
+        for (uint hg = gidx; hg < 360u; hg += uint(WG_THREADS)) {
+            uint hPix = hg >> 1;
+            uint hSub = hg & 1u;
+            uint ry   = hPix / 18u;
+            uint rx   = hPix - ry * 18u;
+            int ih    = int(y0) + int(ry) - 1;
+            int iw    = int(x0) + int(rx) - 1;
+            uint4 val4 = uint4(0u, 0u, 0u, 0u);
+            if (ih >= 0 && ih < int(H) && iw >= 0 && iw < int(W)) {
+                uint4 s4 = InSrc.Load4((uint(ih) * W + uint(iw)) * C3_IC + hSub * 16u + ic0);
+    #if CONV3X3_UPSRC == 1
+                uint4 u4 = InUpSrc.Load4((uint(ih >> 1) * upW + uint(iw >> 1)) * C3_IC + hSub * 16u + ic0);
+                val4.x = satAddU8x4(s4.x, u4.x);
+                val4.y = satAddU8x4(s4.y, u4.y);
+                val4.z = satAddU8x4(s4.z, u4.z);
+                val4.w = satAddU8x4(s4.w, u4.w);
+    #else
+                val4 = s4;
+    #endif
+            }
+            uint dstOff = (hSub * 180u + hPix) * 4u;
+            gsHalo[dstOff + 0u] = val4.x;
+            gsHalo[dstOff + 1u] = val4.y;
+            gsHalo[dstOff + 2u] = val4.z;
+            gsHalo[dstOff + 3u] = val4.w;
+        }
+  #else
         if (haloValid) {
             uint4 val4 = uint4(0u, 0u, 0u, 0u);
             if (haloInBounds) {
@@ -248,6 +282,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             gsHalo[haloDstOff + 2u] = val4.z;
             gsHalo[haloDstOff + 3u] = val4.w;
         }
+  #endif
         GroupMemoryBarrierWithGroupSync();
 
         // Process both 16-channel K-slices from gsHalo before the next barrier!
@@ -365,15 +400,42 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     uint ocLocalDw = ocWave * 4u + dw;
     [unroll]
     for (uint r = 0u; r < 4u; ++r) {
+  #if CONV3X3_OC_TILE == 64
+        uint rowOff = (baseRow + r) * 256u;
+        [unroll]
+        for (uint step = 0u; step < 2u; ++step) {
+            uint px = (lane + step * 32u) >> 2;
+            gsC[rowOff + px * 16u + ocLocalDw] = asint(q[r][step]);
+        }
+  #else
         uint rowOff = (baseRow + r) * 512u;
         [unroll]
         for (uint step = 0u; step < 2u; ++step) {
             uint px = (lane + step * 32u) >> 2;
             gsC[rowOff + px * 32u + ocLocalDw] = asint(q[r][step]);
         }
+  #endif
     }
     GroupMemoryBarrierWithGroupSync();
 
+  #if CONV3X3_OC_TILE == 64
+    [unroll]
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint qIdx = gidx + pass * 256u;
+        uint row  = qIdx >> 6;
+        uint rem  = qIdx & 63u;
+        uint px   = rem >> 2;
+        uint c16  = (rem & 3u) << 4;
+        uint oy   = y0 + row;
+        uint ox   = x0 + px;
+        if (oy < H && ox < W && (ocGroup + c16) < C3_OC) {
+            uint sOff = qIdx * 4u;
+            OutDst.Store4((oy * W + ox) * C3_OC + ocGroup + c16,
+                uint4(asuint(gsC[sOff + 0u]), asuint(gsC[sOff + 1u]),
+                      asuint(gsC[sOff + 2u]), asuint(gsC[sOff + 3u])));
+        }
+    }
+  #else
     [unroll]
     for (uint pass = 0u; pass < 2u; ++pass) {
         uint qIdx = gidx + pass * 512u;
@@ -399,6 +461,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         }
   #endif
     }
+  #endif
 #endif
 }
 

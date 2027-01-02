@@ -11,6 +11,9 @@
 #if !defined(EMBED_TEMPORAL)
   #define EMBED_TEMPORAL -1
 #endif
+#if !defined(EMBED_OUT_C)
+  #define EMBED_OUT_C 32
+#endif
 #include <dx/linalg.h>
 #include "common.hlsli"
 
@@ -262,23 +265,34 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     [unroll] for (uint i = 0u; i < 64u; ++i) mid[i] = float16_t(max(float(midRaw[i]) + asfloat(BiasA.Load(i * 4u)), 0.0f));
 
     // conv_b directly in registers via MulOptimal!
-    using MatB = Matrix<ComponentType::F16, 32, 64, MatrixUse::A, MatrixScope::Thread>;
+    using MatB = Matrix<ComponentType::F16, EMBED_OUT_C, 64, MatrixUse::A, MatrixScope::Thread>;
     MatB matB = MatB::Load<MatrixLayout::MulOptimal>(WeightB, 0u, 0u);
-    vector<float16_t, 32> outRaw = Multiply<float16_t>(matB, mid);
-    vector<float, 32> outF;
-    [unroll] for (uint i = 0u; i < 32u; ++i) outF[i] = float(outRaw[i]) + asfloat(BiasB.Load(i * 4u));
+    vector<float16_t, EMBED_OUT_C> outRaw = Multiply<float16_t>(matB, mid);
+    vector<float, EMBED_OUT_C> outF;
+    [unroll] for (uint i = 0u; i < uint(EMBED_OUT_C); ++i) outF[i] = float(outRaw[i]) + asfloat(BiasB.Load(i * 4u));
 
-    // Pack 32 quantized bytes into 8 uints -> 1 KB/wave gsPack -> 2x contiguous 512B Store4!
-    uint waveBase = waveId * 256u;
-    [unroll] for (uint k = 0u; k < 8u; ++k) {
+    // Pack quantized bytes into (EMBED_OUT_C/4) uints -> gsPack -> contiguous Store4!
+    uint waveBase = waveId * (8u * uint(EMBED_OUT_C));
+    [unroll] for (uint k = 0u; k < uint(EMBED_OUT_C / 4); ++k) {
         uint b0 = uint(clamp(round(outF[k * 4u + 0u]), 0.0f, 255.0f));
         uint b1 = uint(clamp(round(outF[k * 4u + 1u]), 0.0f, 255.0f));
         uint b2 = uint(clamp(round(outF[k * 4u + 2u]), 0.0f, 255.0f));
         uint b3 = uint(clamp(round(outF[k * 4u + 3u]), 0.0f, 255.0f));
-        gsPack[waveBase + u * 32u + k * 4u + sub] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        gsPack[waveBase + u * uint(EMBED_OUT_C) + k * 4u + sub] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
     }
     GroupMemoryBarrier();
 
+  #if EMBED_OUT_C == 16
+    uint c4 = lane & 3u;
+    uint uOut = lane >> 2;
+    uint wh = wh0 + uOut;
+    if (wh < halfW) {
+        uint bOff = waveBase + uOut * 16u + c4 * 4u;
+        uint4 pack4 = transpose4x4Bytes(gsPack[bOff + 0u], gsPack[bOff + 1u],
+                                        gsPack[bOff + 2u], gsPack[bOff + 3u]);
+        OutEmbed.Store4(((hh * halfW + wh) * 64u) + c4 * 16u, pack4);
+    }
+  #else
     uint c8 = lane & 7u;
     [unroll] for (uint m = 0u; m < 2u; ++m) {
         uint uOut = m * 4u + (lane >> 3);
@@ -290,6 +304,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             OutEmbed.Store4(((hh * halfW + wh) * 128u) + c8 * 16u, pack4);
         }
     }
+  #endif
     return;
 #else
 #if defined(USE_WAVE_SCOPE)
@@ -603,26 +618,27 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         EMBED_BARRIER();
     }
 
-    // 3. conv_b: [16 x 64] F16 * [64 x 32] F16 (K-sliced stride=32B) -> accB[2] in registers
-    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE> accB[2];
-    accB[0] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
-    accB[1] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
+    // 3. conv_b: [16 x 64] F16 * [64 x EMBED_OUT_C] F16 (K-sliced stride=32B) -> accB in registers
+  #define EMB_B_TILES (EMBED_OUT_C / 16)
+    Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE> accB[EMB_B_TILES];
+    [unroll] for (uint k = 0u; k < uint(EMB_B_TILES); ++k)
+        accB[k] = Matrix<ComponentType::F32, 16, 16, MatrixUse::Accumulator, LINALG_SCOPE>::Splat(0.0f);
     [unroll] for (uint icTile = 0u; icTile < 64u; icTile += 16u) {
         auto matA = Matrix<ComponentType::F16, 16, 16, MatrixUse::A, LINALG_SCOPE>::Load(
             gsWork, workWaveBase + icTile, GS_MID_STRIDE, MatrixLayout::RowMajor);
-        [unroll] for (uint k = 0u; k < 2u; ++k) {
+        [unroll] for (uint k = 0u; k < uint(EMB_B_TILES); ++k) {
             uint ocTile = k * 16u;
-            uint wOffBytes = (((icTile >> 4) * 32u) + ocTile) * 16u * 2u;
+            uint wOffBytes = (((icTile >> 4) * uint(EMBED_OUT_C)) + ocTile) * 16u * 2u;
             auto matB = Matrix<ComponentType::F16, 16, 16, MatrixUse::B, LINALG_SCOPE>::Load<16>(
                 WeightB, wOffBytes, 16u * 2u, MatrixLayout::ColMajor);
             accB[k].MultiplyAccumulate(matA, matB);
         }
     }
 
-    // Quantize & unshuffle into registers, then stage in gsAcc[0..127] (reused!) for coalesced Store4!
+    // Quantize & unshuffle into registers, then stage in gsAcc (reused!) for coalesced Store4!
     uint packed0[2];
     uint packed1[2];
-    [unroll] for (uint k = 0u; k < 2u; ++k) {
+    [unroll] for (uint k = 0u; k < uint(EMB_B_TILES); ++k) {
         uint ocTile = k * 16u;
         accB[k].Store(gsAcc, accWaveBase, 16u, MatrixLayout::RowMajor);
         EMBED_BARRIER();
@@ -646,16 +662,32 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         EMBED_BARRIER();
     }
 
-    // Reuse gsAcc[accWaveBase .. +127] as gsOutPacked (0 extra LDS!)
+    // Reuse gsAcc[accWaveBase ..] as gsOutPacked (0 extra LDS!)
     [unroll] for (uint step = 0u; step < 2u; ++step) {
         uint u = (lane + step * 32u) >> 4;
-        gsAcc[accWaveBase + u * 32u +  0u + oLane] = asfloat(packed0[step]);
-        gsAcc[accWaveBase + u * 32u + 16u + oLane] = asfloat(packed1[step]);
+        gsAcc[accWaveBase + u * uint(EMBED_OUT_C) +  0u + oLane] = asfloat(packed0[step]);
+  #if EMBED_OUT_C == 32
+        gsAcc[accWaveBase + u * uint(EMBED_OUT_C) + 16u + oLane] = asfloat(packed1[step]);
+  #endif
     }
     EMBED_BARRIER();
 
-    // 4. Write 4 half-res pixels (512 bytes = 32 uint4s -> 1 coalesced Store4 per lane!)
+    // 4. Write 4 half-res pixels via coalesced Store4!
     {
+  #if EMBED_OUT_C == 16
+        if (lane < 16u) {
+            uint u   = lane >> 2;  // 0..3 half-res pixel
+            uint dw4 = lane & 3u;  // 0..3 uint4 within 64B pixel
+            uint wh  = wh0 + u;
+            if (wh < halfW) {
+                uint srcIdx = accWaveBase + u * 16u + dw4 * 4u;
+                uint4 pack4 = uint4(asuint(gsAcc[srcIdx + 0u]), asuint(gsAcc[srcIdx + 1u]),
+                                    asuint(gsAcc[srcIdx + 2u]), asuint(gsAcc[srcIdx + 3u]));
+                uint byteOff = ((hh * halfW + wh) * 64u) + dw4 * 16u;
+                OutEmbed.Store4(byteOff, pack4);
+            }
+        }
+  #else
         uint u   = lane >> 3;  // 0..3 half-res pixel
         uint dw4 = lane & 7u;  // 0..7 uint4 within 128B pixel
         uint wh  = wh0 + u;
@@ -666,6 +698,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             uint byteOff = ((hh * halfW + wh) * 128u) + dw4 * 16u;
             OutEmbed.Store4(byteOff, pack4);
         }
+  #endif
     }
 #endif // USE_THREAD_MULOPT
 }

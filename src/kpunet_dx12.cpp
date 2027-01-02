@@ -147,16 +147,21 @@ struct Denoiser::Impl {
   ComPtr<ID3D12PipelineState> psoConv3x3Ic32Oc128;
   ComPtr<ID3D12PipelineState> psoConv3x3Ic128Oc128;
   ComPtr<ID3D12PipelineState> psoConv3x3Oc96;
+  ComPtr<ID3D12PipelineState> psoConv3x3Oc64;
   ComPtr<ID3D12PipelineState> psoConv3x3UpSrc;
   ComPtr<ID3D12PipelineState> psoConv3x3UpSrcIc128Oc128;
   ComPtr<ID3D12PipelineState> psoConv3x3UpSrcOc96;
+  ComPtr<ID3D12PipelineState> psoConv3x3UpSrcOc64;
   ComPtr<ID3D12PipelineState> psoConv1x1;
   ComPtr<ID3D12PipelineState> psoConv1x1M0Oc256;
   ComPtr<ID3D12PipelineState> psoConv1x1M1Oc128;
   ComPtr<ID3D12PipelineState> psoConv1x1M2Oc128;
+  ComPtr<ID3D12PipelineState> psoConv1x1FusedEnc128;
   ComPtr<ID3D12PipelineState> psoConv1x1FusedEnc192;
   ComPtr<ID3D12PipelineState> psoConv1x1FusedEnc256;
+  ComPtr<ID3D12PipelineState> psoConv1x1FusedDec0_128;
   ComPtr<ID3D12PipelineState> psoConv1x1FusedDec0_256;
+  ComPtr<ID3D12PipelineState> psoConv1x1FusedDec128;
   ComPtr<ID3D12PipelineState> psoConv1x1FusedDec192;
   ComPtr<ID3D12PipelineState> psoConv1x1FusedDec256;
   ComPtr<ID3D12PipelineState> psoMaxPool;
@@ -166,6 +171,7 @@ struct Denoiser::Impl {
   // Weights
   uint32_t embedInC = 0;
   uint32_t embedInCPadded = 16;
+  uint32_t embedOutC = 32;
   bool useThreadEmbed = false;
   GpuBuffer embedWeightA, embedBiasA, embedWeightB, embedBiasB;
   bool useThreadDec0 = false;
@@ -370,12 +376,16 @@ struct Denoiser::Impl {
           rsConv3x3.Get(), dir + "conv3x3_linalg_ic128_oc128_wave.dxil");
       psoConv3x3Oc96 = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg_oc96_wave.dxil");
+      psoConv3x3Oc64 = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + "conv3x3_linalg_oc64_wave.dxil");
       psoConv3x3UpSrc = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_wave.dxil");
       psoConv3x3UpSrcIc128Oc128 = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_ic128_oc128_wave.dxil");
       psoConv3x3UpSrcOc96 = ctx.createComputePsoFromFile(
           rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_oc96_wave.dxil");
+      psoConv3x3UpSrcOc64 = ctx.createComputePsoFromFile(
+          rsConv3x3.Get(), dir + "conv3x3_linalg_upsrc_oc64_wave.dxil");
       psoConv1x1 = ctx.createComputePsoFromFile(
           rsConv1x1.Get(), dir + "conv1x1_linalg_m0_oc128_wave.dxil");
       psoConv1x1M0Oc256 = ctx.createComputePsoFromFile(
@@ -384,12 +394,18 @@ struct Denoiser::Impl {
           rsConv1x1.Get(), dir + "conv1x1_linalg_m1_oc128_wave.dxil");
       psoConv1x1M2Oc128 = ctx.createComputePsoFromFile(
           rsConv1x1.Get(), dir + "conv1x1_linalg_m2_oc128_wave.dxil");
+      psoConv1x1FusedEnc128 = ctx.createComputePsoFromFile(
+          rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc128_wave.dxil");
       psoConv1x1FusedEnc192 = ctx.createComputePsoFromFile(
           rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc192_wave.dxil");
       psoConv1x1FusedEnc256 = ctx.createComputePsoFromFile(
           rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc256_wave.dxil");
+      psoConv1x1FusedDec0_128 = ctx.createComputePsoFromFile(
+          rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec0_mc128_wave.dxil");
       psoConv1x1FusedDec0_256 = ctx.createComputePsoFromFile(
           rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec0_mc256_wave.dxil");
+      psoConv1x1FusedDec128 = ctx.createComputePsoFromFile(
+          rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec_mc128_wave.dxil");
       psoConv1x1FusedDec192 = ctx.createComputePsoFromFile(
           rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec_mc192_wave.dxil");
       psoConv1x1FusedDec256 = ctx.createComputePsoFromFile(
@@ -403,12 +419,18 @@ struct Denoiser::Impl {
       psoConv1x1 = ctx.createComputePsoFromFile(
           rsConv1x1.Get(), dir + (useLinAlg ? ("conv1x1" + laSuffix) : "conv1x1_fallback.dxil"));
       if (!useLinAlg) {
+        psoConv1x1FusedEnc128 = ctx.createComputePsoFromFile(
+            rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc128_fallback.dxil");
         psoConv1x1FusedEnc192 = ctx.createComputePsoFromFile(
             rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc192_fallback.dxil");
         psoConv1x1FusedEnc256 = ctx.createComputePsoFromFile(
             rsConv1x1Fused.Get(), dir + "conv1x1_fused_enc_mc256_fallback.dxil");
+        psoConv1x1FusedDec0_128 = ctx.createComputePsoFromFile(
+            rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec0_mc128_fallback.dxil");
         psoConv1x1FusedDec0_256 = ctx.createComputePsoFromFile(
             rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec0_mc256_fallback.dxil");
+        psoConv1x1FusedDec128 = ctx.createComputePsoFromFile(
+            rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec_mc128_fallback.dxil");
         psoConv1x1FusedDec192 = ctx.createComputePsoFromFile(
             rsConv1x1Fused.Get(), dir + "conv1x1_fused_dec_mc192_fallback.dxil");
         psoConv1x1FusedDec256 = ctx.createComputePsoFromFile(
@@ -435,8 +457,19 @@ struct Denoiser::Impl {
 
     embedInC = static_cast<uint32_t>(wA.dims[1]);
     embedInCPadded = roundUp(embedInC, 16u);
+    embedOutC = static_cast<uint32_t>(wB.dims[0]);
+    const bool isLiteEmbed = (embedOutC == 16u && mode == FilterMode::Temporal);
+    if (isLiteEmbed) {
+      if (useLinAlg && ctx.info().usingWaveScope) {
+        psoEmbed = ctx.createComputePsoFromFile(
+            rsEmbed.Get(), dir + "embed_linalg_temporal_oc16_wave.dxil");
+      } else if (!useLinAlg) {
+        psoEmbed = ctx.createComputePsoFromFile(
+            rsEmbed.Get(), dir + "embed_fallback_temporal_oc16.dxil");
+      }
+    }
     auto wAPack = repackWeight1x1F16(wA, static_cast<int>(embedInCPadded), 64);
-    auto wBPack = repackWeight1x1F16(wB, 64, 32);
+    auto wBPack = repackWeight1x1F16(wB, 64, static_cast<int>(embedOutC));
 
     useThreadEmbed = false;
     if (config.enableThreadMulOptF16 && useLinAlg && ctx.info().usingWaveScope &&
@@ -448,11 +481,13 @@ struct Denoiser::Impl {
           wAPack.data(), 64u, embedInCPadded, 2u, false,
           D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR, 64u * 2u, mulA, szA);
       bool okB = okA && ctx.convertMatrixToMulOptimal(
-          wBPack.data(), 32u, 64u, 2u, false,
-          D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR, 32u * 2u, mulB, szB);
+          wBPack.data(), embedOutC, 64u, 2u, false,
+          D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR, embedOutC * 2u, mulB, szB);
       if (okA && okB) {
         try {
-          const std::string modeTag = (mode == FilterMode::Temporal) ? "_temporal" : "_spatial";
+          const std::string modeTag = (mode == FilterMode::Temporal)
+              ? (isLiteEmbed ? "_temporal_oc16" : "_temporal")
+              : "_spatial";
           psoEmbed = ctx.createComputePsoFromFile(
               rsEmbed.Get(), dir + "embed_linalg" + modeTag + "_thread.dxil");
           embedWeightA = std::move(mulA);
@@ -478,7 +513,7 @@ struct Denoiser::Impl {
         ctx.uploadBufferSync(embedWeightB, wBF32.data(), wBF32.size() * sizeof(float));
       } else {
         embedWeightA = uploadAndConvertWeight(wAPack.data(), embedInCPadded, 64u, 2u, 1u);
-        embedWeightB = uploadAndConvertWeight(wBPack.data(), 64u, 32u, 2u, 1u);
+        embedWeightB = uploadAndConvertWeight(wBPack.data(), 64u, embedOutC, 2u, 1u);
       }
     }
     embedBiasA   = ctx.createDefaultBuffer(bA.bytes.size(), false);
@@ -613,7 +648,7 @@ struct Denoiser::Impl {
     uint32_t h3 = h2 >> 1,    w3 = w2 >> 1;
     uint32_t h4 = h3 >> 1,    w4 = w3 >> 1;
 
-    bufSkip0    = makeActBuf(h0, w0, 128);
+    bufSkip0    = makeActBuf(h0, w0, embedOutC * 4u);
     bufSkip1    = makeActBuf(h1, w1, enc0.proj.OC);
     bufSkip2    = makeActBuf(h2, w2, enc1.proj.OC);
     bufSkip3    = makeActBuf(h3, w3, enc2.proj.OC);
@@ -666,15 +701,18 @@ struct Denoiser::Impl {
 
     Conv3x3CB cb{ H, W, w.IC, w.OC, upSrc ? 1u : 0u, upH, upW, 0u };
     const bool useOc96 = ctx.info().usingLinAlg && ctx.info().usingWaveScope && (w.OC % 96u == 0u);
+    const bool useOc64 = ctx.info().usingLinAlg && ctx.info().usingWaveScope && !useOc96 && (w.OC == 64u);
     cmd->SetComputeRootSignature(rsConv3x3.Get());
     ID3D12PipelineState* conv3x3Pso = psoConv3x3.Get();
     if (ctx.info().usingLinAlg && ctx.info().usingWaveScope) {
       if (upSrc) {
         if (useOc96)                              conv3x3Pso = psoConv3x3UpSrcOc96.Get();
+        else if (useOc64)                         conv3x3Pso = psoConv3x3UpSrcOc64.Get();
         else if (w.IC == 128u && w.OC == 128u)    conv3x3Pso = psoConv3x3UpSrcIc128Oc128.Get();
         else                                      conv3x3Pso = psoConv3x3UpSrc.Get();
       } else {
         if (useOc96)                              conv3x3Pso = psoConv3x3Oc96.Get();
+        else if (useOc64)                         conv3x3Pso = psoConv3x3Oc64.Get();
         else if (w.IC == 32u && w.OC == 128u)     conv3x3Pso = psoConv3x3Ic32Oc128.Get();
         else if (w.IC == 128u && w.OC == 128u)    conv3x3Pso = psoConv3x3Ic128Oc128.Get();
         else                                      conv3x3Pso = psoConv3x3.Get();
@@ -691,7 +729,7 @@ struct Denoiser::Impl {
 
     if (ctx.info().usingLinAlg) {
       if (ctx.info().usingWaveScope) {
-        const uint32_t ocTile = useOc96 ? 96u : 128u;
+        const uint32_t ocTile = useOc96 ? 96u : (useOc64 ? 64u : 128u);
         cmd->Dispatch(ceilDiv(W, 16u), ceilDiv(H, 8u), ceilDiv(w.OC, ocTile));
       } else {
         cmd->Dispatch(ceilDiv(H * W, 16u), ceilDiv(w.OC, 16u), 1);
@@ -818,9 +856,11 @@ struct Denoiser::Impl {
     std::string p(name);
     dispatchConv3x3((p + ".spat_conv").c_str(), in, nullptr, blk.spat, bufTmpSpat, H, W, 0, 0);
     if (enableFusion && (!ctx.info().usingLinAlg || ctx.info().usingWaveScope) &&
-        ((blk.expd.IC == 96u && blk.expd.OC == 192u && blk.proj.OC == 96u) ||
+        ((blk.expd.IC == 64u && blk.expd.OC == 128u && blk.proj.OC == 64u) ||
+         (blk.expd.IC == 96u && blk.expd.OC == 192u && blk.proj.OC == 96u) ||
          (blk.expd.IC == 128u && blk.expd.OC == 256u && blk.proj.OC == 128u))) {
-      ID3D12PipelineState* pso = (blk.expd.OC == 192u) ? psoConv1x1FusedEnc192.Get()
+      ID3D12PipelineState* pso = (blk.expd.OC == 128u) ? psoConv1x1FusedEnc128.Get()
+                               : (blk.expd.OC == 192u) ? psoConv1x1FusedEnc192.Get()
                                                        : psoConv1x1FusedEnc256.Get();
       dispatchConv1x1Fused((p + ".fused_expd_proj_pool").c_str(), pso,
                            bufTmpSpat, blk.expd, blk.proj, nullptr,
@@ -870,18 +910,23 @@ struct Denoiser::Impl {
       }
     }
     if (enableFusion && (!ctx.info().usingLinAlg || ctx.info().usingWaveScope)) {
-      if (!blk.proj.valid && !outTensor &&
-          blk.expd.IC == 128u && blk.expd.OC == 256u && blk.fe.OCPadded <= 128u) {
-        dispatchConv1x1Fused((p + ".fused_expd_fe").c_str(), psoConv1x1FusedDec0_256.Get(),
+      if (!blk.proj.valid && !outTensor && blk.fe.OCPadded <= 128u &&
+          ((blk.expd.IC == 64u && blk.expd.OC == 128u) ||
+           (blk.expd.IC == 128u && blk.expd.OC == 256u))) {
+        ID3D12PipelineState* pso = (blk.expd.OC == 128u) ? psoConv1x1FusedDec0_128.Get()
+                                                         : psoConv1x1FusedDec0_256.Get();
+        dispatchConv1x1Fused((p + ".fused_expd_fe").c_str(), pso,
                              bufTmpSpat, blk.expd, blk.fe, nullptr,
                              outFe, nullptr, H, W,
                              blk.fe.OC, blk.fe.OCPadded, blk.featCPadded, 0.0f);
         return;
       }
       if (blk.proj.valid && outTensor && blk.fe.OCPadded <= 128u &&
-          ((blk.expd.IC == 96u && blk.expd.OC == 192u && blk.proj.OC == 96u) ||
+          ((blk.expd.IC == 64u && blk.expd.OC == 128u && blk.proj.OC == 64u) ||
+           (blk.expd.IC == 96u && blk.expd.OC == 192u && blk.proj.OC == 96u) ||
            (blk.expd.IC == 128u && blk.expd.OC == 256u && blk.proj.OC == 128u))) {
-        ID3D12PipelineState* pso = (blk.expd.OC == 192u) ? psoConv1x1FusedDec192.Get()
+        ID3D12PipelineState* pso = (blk.expd.OC == 128u) ? psoConv1x1FusedDec128.Get()
+                                 : (blk.expd.OC == 192u) ? psoConv1x1FusedDec192.Get()
                                                          : psoConv1x1FusedDec256.Get();
         dispatchConv1x1Fused((p + ".fused_expd_proj_fe").c_str(), pso,
                              bufTmpSpat, blk.expd, blk.proj, &blk.fe,

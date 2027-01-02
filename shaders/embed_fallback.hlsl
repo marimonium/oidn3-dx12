@@ -11,6 +11,10 @@
 #ifndef EMBED_TEMPORAL
 #define EMBED_TEMPORAL 0
 #endif
+#ifndef EMBED_OUT_C
+#define EMBED_OUT_C 32
+#endif
+#define EMBED_OC4 (EMBED_OUT_C / 4)
 
 cbuffer EmbedCB : register(b0) {
     uint imgW;
@@ -215,9 +219,9 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 #endif
 
     // 2. Fused conv_a + ReLU + conv_b in 4-channel hidden chunks (wave-uniform Load4 -> SGPRs)
-    float4 outAcc[8];
+    float4 outAcc[EMBED_OC4];
     [unroll]
-    for (uint oc4 = 0u; oc4 < 8u; ++oc4) {
+    for (uint oc4 = 0u; oc4 < uint(EMBED_OC4); ++oc4) {
         outAcc[oc4] = float4(BiasB[oc4 * 4u + 0u], BiasB[oc4 * 4u + 1u],
                              BiasB[oc4 * 4u + 2u], BiasB[oc4 * 4u + 3u]);
     }
@@ -249,40 +253,53 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         float h2 = roundToHalf(max(a4.z, 0.0f));
         float h3 = roundToHalf(max(a4.w, 0.0f));
 
-        uint b0 = (m + 0u) * 128u;
+        uint b0 = (m + 0u) * uint(EMBED_OUT_C * 4);
         [unroll]
-        for (uint oc4 = 0u; oc4 < 8u; ++oc4)
+        for (uint oc4 = 0u; oc4 < uint(EMBED_OC4); ++oc4)
             outAcc[oc4] += h0 * asfloat(WeightB.Load4(b0 + oc4 * 16u));
 
-        uint b1 = (m + 1u) * 128u;
+        uint b1 = (m + 1u) * uint(EMBED_OUT_C * 4);
         [unroll]
-        for (uint oc4 = 0u; oc4 < 8u; ++oc4)
+        for (uint oc4 = 0u; oc4 < uint(EMBED_OC4); ++oc4)
             outAcc[oc4] += h1 * asfloat(WeightB.Load4(b1 + oc4 * 16u));
 
-        uint b2 = (m + 2u) * 128u;
+        uint b2 = (m + 2u) * uint(EMBED_OUT_C * 4);
         [unroll]
-        for (uint oc4 = 0u; oc4 < 8u; ++oc4)
+        for (uint oc4 = 0u; oc4 < uint(EMBED_OC4); ++oc4)
             outAcc[oc4] += h2 * asfloat(WeightB.Load4(b2 + oc4 * 16u));
 
-        uint b3 = (m + 3u) * 128u;
+        uint b3 = (m + 3u) * uint(EMBED_OUT_C * 4);
         [unroll]
-        for (uint oc4 = 0u; oc4 < 8u; ++oc4)
+        for (uint oc4 = 0u; oc4 < uint(EMBED_OC4); ++oc4)
             outAcc[oc4] += h3 * asfloat(WeightB.Load4(b3 + oc4 * 16u));
     }
 
     // 3. Epilogue: 4 KB gsPack pixel-unshuffle + coalesced 128-bit Store4
     [unroll]
-    for (uint k = 0u; k < 8u; ++k) {
+    for (uint k = 0u; k < uint(EMBED_OC4); ++k) {
         float4 v = outAcc[k];
         uint q0 = uint(clamp(round(v.x), 0.0f, 255.0f));
         uint q1 = uint(clamp(round(v.y), 0.0f, 255.0f));
         uint q2 = uint(clamp(round(v.z), 0.0f, 255.0f));
         uint q3 = uint(clamp(round(v.w), 0.0f, 255.0f));
-        gsPack[u * 32u + k * 4u + sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        gsPack[u * uint(EMBED_OUT_C) + k * 4u + sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
     }
 
     GroupMemoryBarrierWithGroupSync();
 
+  #if EMBED_OUT_C == 16
+    {
+        uint uOut = gidx >> 2;
+        uint c4   = gidx & 3u;
+        uint wh   = wh0 + uOut;
+        if (wh < halfW) {
+            uint bOff = uOut * 16u + c4 * 4u;
+            uint4 pack4 = transpose4x4Bytes(gsPack[bOff + 0u], gsPack[bOff + 1u],
+                                            gsPack[bOff + 2u], gsPack[bOff + 3u]);
+            OutEmbed.Store4(((hh * halfW + wh) * 64u) + c4 * 16u, pack4);
+        }
+    }
+  #else
     [unroll]
     for (uint m = 0u; m < 2u; ++m) {
         uint idx  = m * 128u + gidx;
@@ -296,4 +313,5 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             OutEmbed.Store4(((hh * halfW + wh) * 128u) + c8 * 16u, pack4);
         }
     }
+  #endif
 }
